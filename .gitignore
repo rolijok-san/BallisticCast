@@ -1,0 +1,34 @@
+# Roblox Studio & Rojo build artifacts
+*.rbxl
+*.rbxlx
+*.rbxm
+*.rbxmx
+*.lock.json
+
+# Wally package manager
+Packages/
+DevPackages/
+ServerPackages/
+wally.lock
+
+# Luau LSP / toolchain caches
+.luaurc
+.lune/
+.aftman/
+.rokit/
+
+# Editors & IDEs
+.vscode/
+.idea/
+*.sublime-workspace
+*.sublime-project
+
+# OS artifacts
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Logs & temporary files
+*.log
+*.tmp
+*.bak

@@ -1,0 +1,75 @@
+{
+  "name": "Game",
+  "className": "DataModel",
+  "children": [
+    {
+      "name": "ReplicatedStorage",
+      "className": "ReplicatedStorage",
+      "children": [
+        {
+          "name": "BallisticCast",
+          "className": "Folder",
+          "filePaths": ["src"],
+          "children": [
+            {
+              "name": "Core",
+              "className": "Folder",
+              "filePaths": ["src/Core"],
+              "children": [
+                { "name": "EntityStore", "className": "ModuleScript", "filePaths": ["src/Core/EntityStore.luau"] },
+                { "name": "HitboxGrid", "className": "ModuleScript", "filePaths": ["src/Core/HitboxGrid.luau"] },
+                { "name": "HitHistory", "className": "ModuleScript", "filePaths": ["src/Core/HitHistory.luau"] },
+                { "name": "PierceTable", "className": "ModuleScript", "filePaths": ["src/Core/PierceTable.luau"] },
+                { "name": "WorldGrid", "className": "ModuleScript", "filePaths": ["src/Core/WorldGrid.luau"] }
+              ]
+            },
+            {
+              "name": "Math",
+              "className": "Folder",
+              "filePaths": ["src/Math"],
+              "children": [
+                { "name": "ClosedFormLTI", "className": "ModuleScript", "filePaths": ["src/Math/ClosedFormLTI.luau"] },
+                { "name": "CurvatureBound", "className": "ModuleScript", "filePaths": ["src/Math/CurvatureBound.luau"] },
+                { "name": "FixedPoint", "className": "ModuleScript", "filePaths": ["src/Math/FixedPoint.luau"] },
+                { "name": "SegmentMath", "className": "ModuleScript", "filePaths": ["src/Math/SegmentMath.luau"] }
+              ]
+            },
+            {
+              "name": "Net",
+              "className": "Folder",
+              "filePaths": ["src/Net"],
+              "children": [
+                { "name": "WireCodec", "className": "ModuleScript", "filePaths": ["src/Net/WireCodec.luau"] }
+              ]
+            },
+            {
+              "name": "Pipeline",
+              "className": "Folder",
+              "filePaths": ["src/Pipeline"],
+              "children": [
+                { "name": "ParallelCodec", "className": "ModuleScript", "filePaths": ["src/Pipeline/ParallelCodec.luau"] },
+                { "name": "ParallelPool", "className": "ModuleScript", "filePaths": ["src/Pipeline/ParallelPool.luau"] },
+                { "name": "ParallelWorker", "className": "ModuleScript", "filePaths": ["src/Pipeline/ParallelWorker.luau"] },
+                { "name": "Stepper", "className": "ModuleScript", "filePaths": ["src/Pipeline/Stepper.luau"] },
+                { "name": "SweptCollision", "className": "ModuleScript", "filePaths": ["src/Pipeline/SweptCollision.luau"] }
+              ]
+            },
+            {
+              "name": "Render",
+              "className": "Folder",
+              "filePaths": ["src/Render"],
+              "children": [
+                { "name": "BulkRenderer", "className": "ModuleScript", "filePaths": ["src/Render/BulkRenderer.luau"] }
+              ]
+            },
+            { "name": "BallisticCast", "className": "ModuleScript", "filePaths": ["src/BallisticCast.luau"] },
+            { "name": "BallisticControllerModule", "className": "ModuleScript", "filePaths": ["src/BallisticControllerModule.luau"] },
+            { "name": "Caster", "className": "ModuleScript", "filePaths": ["src/Caster.luau"] },
+            { "name": "Presets", "className": "ModuleScript", "filePaths": ["src/Presets.luau"] },
+            { "name": "Types", "className": "ModuleScript", "filePaths": ["src/Types.luau"] }
+          ]
+        }
+      ]
+    }
+  ]
+}
