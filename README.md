@@ -47,8 +47,8 @@ local handle = caster:Fire(muzzlePosition, aimDirection, 350)
 
 local pos = caster:PositionAt(handle)
 caster:Despawn(handle)
-caster:Destroy()```
-
+caster:Destroy()
+```
 
 `Fire` accepts optional overrides: `drag`, `lifetime`, `gravity` (Vector3), `startTime`, `flags`, `localId`.
 
