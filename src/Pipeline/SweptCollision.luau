@@ -11,6 +11,11 @@ oooooooooo.        .o.       ooooo        ooooo        ooooo  .oooooo..o ooooooo
 o888bood8P'  o88o     o8888o o888ooooood8 o888ooooood8 o888o 8""88888P'      o888o     o888o  `Y8bood8P'   `Y8bood8P'  o88o     o8888o 8""88888P'      o888o     
 
     HitboxPass, clamped WorldPass, earliest-hit ordering, and pierce/ricochet DAG re-entry, where each pierce spends a per-material or per-tag cost from Core.PierceTable against pierceCap
+
+    Re-entry advances time by the time needed to travel the same clamped step it advances in space along the chord, so
+    tHit stays on the trajectory through any number of pierces. Earliest-hit ordering is strict on tHit and distanceSq is
+    the squared path distance from the span origin to the hit. Ricochet results carry no velocity: the Stepper reflects
+    the integrator velocity at tHit.
 ]]
 
 local Types = require(script.Parent.Parent.Types)
@@ -18,7 +23,7 @@ local HitboxGridModule = require(script.Parent.Parent.Core.HitboxGrid)
 local WorldGridModule = require(script.Parent.Parent.Core.WorldGrid)
 local PierceTable = require(script.Parent.Parent.Core.PierceTable)
 
-export type CastShape = "Raycast" | "Spherecast" | "Blockcast"
+export type CastShape = Types.CastShape
 
 export type SegmentSpan = {
 	ax: number,
@@ -55,7 +60,8 @@ export type RaycastHook = (
 	direction: vector,
 	filter: { Instance },
 	castShape: CastShape?,
-	castSize: vector?
+	castSize: vector?,
+	radius: number?
 ) -> RaycastResult?
 
 export type SweptCollision = {
@@ -74,12 +80,41 @@ export type SweptCollision = {
 
 local SweptCollisionModule = {}
 
-local candidateScratch: { Types.HitboxRecord } = {}
-
-local raycastParams = RaycastParams.new()
-raycastParams.FilterType = Enum.RaycastFilterType.Exclude
-
 local EMPTY_FILTER: { Instance } = {}
+
+-- Studs of wall per pierce-cost multiple.
+-- 0 = per-surface pricing (a 1-stud and a 100-stud wall cost the same single pierce).
+-- > 0 = cost becomes ceil(tableCost * max(1, thickness / THICKNESS_UNIT)) and re-entry resumes just past the exit face.
+local THICKNESS_UNIT = 0
+
+local backParams = RaycastParams.new()
+backParams.FilterType = Enum.RaycastFilterType.Include
+
+-- Chord length through `inst` from the hit point toward the span end: one reverse cast from the far end, filtered to that part.
+-- No back hit means the part extends past the span end, so the whole remaining chord counts.
+local function wallThickness(
+	inst: Instance,
+	hx: number,
+	hy: number,
+	hz: number,
+	dirX: number,
+	dirY: number,
+	dirZ: number,
+	remain: number
+): number
+	backParams.FilterDescendantsInstances = { inst }
+	local back = workspace:Raycast(
+		Vector3.new(hx + dirX * remain, hy + dirY * remain, hz + dirZ * remain),
+		Vector3.new(-dirX * remain, -dirY * remain, -dirZ * remain),
+		backParams
+	)
+	if back == nil then
+		return remain
+	end
+	local p = back.Position
+	local ex, ey, ez = p.X - hx, p.Y - hy, p.Z - hz
+	return math.sqrt(ex * ex + ey * ey + ez * ez)
+end
 
 local function resolveCastShape(shape: CastShape?, radius: number, castSize: vector?): CastShape
 	if shape == "Blockcast" and castSize ~= nil then
@@ -102,8 +137,18 @@ local function computeEffectiveRadius(shape: CastShape, radius: number, castSize
 		local halfMax = 0.5 * math.max(math.abs(castSize.x), math.abs(castSize.y), math.abs(castSize.z))
 		return if halfMax > 0 then halfMax else math.max(0, radius)
 	end
+	if shape == "Spherecast" and castSize ~= nil and castSize.x > 0 then
+		return 0.5 * castSize.x
+	end
 	return math.max(0, radius)
 end
+
+function SweptCollisionModule.effectiveRadius(shape: CastShape?, radius: number, castSize: vector?): number
+	return computeEffectiveRadius(resolveCastShape(shape, radius, castSize), radius, castSize)
+end
+
+local sharedCastParams = RaycastParams.new()
+sharedCastParams.FilterType = Enum.RaycastFilterType.Exclude
 
 local function defaultCast(
 	origin: vector,
@@ -111,9 +156,11 @@ local function defaultCast(
 	shape: CastShape,
 	radius: number,
 	castSize: vector?,
-	filter: { Instance }
+	filter: { Instance },
+	include: boolean
 ): RaycastResult?
-	raycastParams.FilterDescendantsInstances = filter
+	sharedCastParams.FilterType = if include then Enum.RaycastFilterType.Include else Enum.RaycastFilterType.Exclude
+	sharedCastParams.FilterDescendantsInstances = filter
 	local pos = Vector3.new(origin.x, origin.y, origin.z)
 	local dir = Vector3.new(direction.x, direction.y, direction.z)
 	if shape == "Blockcast" and castSize ~= nil then
@@ -121,11 +168,11 @@ local function defaultCast(
 		local by = math.max(1e-3, math.abs(castSize.y))
 		local bz = math.max(1e-3, math.abs(castSize.z))
 		local lookAt = if dir.Magnitude > 1e-6 then CFrame.lookAt(pos, pos + dir) else CFrame.new(pos)
-		return workspace:Blockcast(lookAt, Vector3.new(bx, by, bz), dir, raycastParams)
+		return workspace:Blockcast(lookAt, Vector3.new(bx, by, bz), dir, sharedCastParams)
 	elseif shape == "Spherecast" and radius > 0 then
-		return workspace:Spherecast(pos, radius, dir, raycastParams)
+		return workspace:Spherecast(pos, radius, dir, sharedCastParams)
 	end
-	return workspace:Raycast(pos, dir, raycastParams)
+	return workspace:Raycast(pos, dir, sharedCastParams)
 end
 
 local function sweptSphereEntry(
@@ -143,7 +190,7 @@ local function sweptSphereEntry(
 	tvz: number,
 	spanDur: number,
 	radius: number
-): (boolean, number, number, number, number, number)
+): (boolean, number, number, number, number)
 	local ox = ax - cx0
 	local oy = ay - cy0
 	local oz = az - cz0
@@ -151,7 +198,7 @@ local function sweptSphereEntry(
 	local cVal = ox * ox + oy * oy + oz * oz - rSq
 
 	if cVal <= 0 then
-		return true, 0, ax, ay, az, ox * ox + oy * oy + oz * oz
+		return true, 0, ax, ay, az
 	end
 
 	local dxRel = (bx - ax) - tvx * spanDur
@@ -181,15 +228,7 @@ local function sweptSphereEntry(
 	local px = ax + (bx - ax) * tau
 	local py = ay + (by - ay) * tau
 	local pz = az + (bz - az) * tau
-	local cHitX = cx0 + tvx * (tau * spanDur)
-	local cHitY = cy0 + tvy * (tau * spanDur)
-	local cHitZ = cz0 + tvz * (tau * spanDur)
-	local rx = px - cHitX
-	local ry = py - cHitY
-	local rz = pz - cHitZ
-	local distSq = rx * rx + ry * ry + rz * rz
-
-	return true, tau, px, py, pz, distSq
+	return true, tau, px, py, pz
 end
 
 local function rayEntryTime(
@@ -242,7 +281,7 @@ local function sweptCapsuleEntry(
 	tvz: number,
 	spanDur: number,
 	radius: number
-): (boolean, number, number, number, number, number, number, number, number)
+): (boolean, number, number, number, number, number, number, number)
 	local rSq = radius * radius
 	local dxRel = (bx - ax) - tvx * spanDur
 	local dyRel = (by - ay) - tvy * spanDur
@@ -299,7 +338,7 @@ local function sweptCapsuleEntry(
 	end
 
 	if tau > 1 then
-		return false, 2, bx, by, bz, sx0, sy0, sz0, math.huge
+		return false, 2, bx, by, bz, sx0, sy0, sz0
 	end
 
 	local px = ax + (bx - ax) * tau
@@ -321,16 +360,12 @@ local function sweptCapsuleEntry(
 	local cx = axx * u
 	local cy = ayy * u
 	local cz = azz * u
-	local ex = rx - cx
-	local ey = ry - cy
-	local ez = rz - cz
-	local distSq = ex * ex + ey * ey + ez * ez
-
 	local shift = tau * spanDur
-	return true, tau, px, py, pz, sx0 + cx + tvx * shift, sy0 + cy + tvy * shift, sz0 + cz + tvz * shift, distSq
+	return true, tau, px, py, pz, sx0 + cx + tvx * shift, sy0 + cy + tvy * shift, sz0 + cz + tvz * shift
 end
 
 function SweptCollisionModule.new(): SweptCollision
+	local candidateScratch: { Types.HitboxRecord } = {}
 	local spanScratchA: SegmentSpan = {
 		ax = 0,
 		ay = 0,
@@ -361,47 +396,6 @@ function SweptCollisionModule.new(): SweptCollision
 		ignoreTargetId = 0,
 		hasDynamicWorld = false,
 	}
-	local pendingPierceCost = 1
-	local resultBuf: CollisionStepResult = {
-		hit = nil,
-		continueSpan = nil,
-		newVelX = nil,
-		newVelY = nil,
-		newVelZ = nil,
-		newPosX = nil,
-		newPosY = nil,
-		newPosZ = nil,
-		consumePiercing = false,
-		consumeRicochet = false,
-		pierceCost = 1,
-	}
-
-	local function fillResult(
-		hit: Types.HitCandidate?,
-		continueSpan: SegmentSpan?,
-		newVelX: number?,
-		newVelY: number?,
-		newVelZ: number?,
-		newPosX: number?,
-		newPosY: number?,
-		newPosZ: number?,
-		consumePiercing: boolean,
-		consumeRicochet: boolean
-	): CollisionStepResult
-		resultBuf.hit = hit
-		resultBuf.continueSpan = continueSpan
-		resultBuf.newVelX = newVelX
-		resultBuf.newVelY = newVelY
-		resultBuf.newVelZ = newVelZ
-		resultBuf.newPosX = newPosX
-		resultBuf.newPosY = newPosY
-		resultBuf.newPosZ = newPosZ
-		resultBuf.consumePiercing = consumePiercing
-		resultBuf.consumeRicochet = consumeRicochet
-		resultBuf.pierceCost = pendingPierceCost
-		pendingPierceCost = 1
-		return resultBuf
-	end
 
 	local self: SweptCollision = {
 		evaluateSpan = nil :: any,
@@ -440,10 +434,8 @@ function SweptCollisionModule.new(): SweptCollision
 		local dirX = dx * invSegLen
 		local dirY = dy * invSegLen
 		local dirZ = dz * invSegLen
-		local speedEst = segLen / safeDur
 
 		local bestT = 2
-		local bestDistSq = math.huge
 		local bestKind: Types.HitKind? = nil
 		local bestTargetId = 0
 		local bestInstance: Instance? = nil
@@ -475,7 +467,7 @@ function SweptCollisionModule.new(): SweptCollision
 			local tvz = tv.z
 
 			if rec.kind == "Sphere" then
-				local hitOk, tHit, qx, qy, qz, distSq = sweptSphereEntry(
+				local hitOk, tHit, qx, qy, qz = sweptSphereEntry(
 					ax,
 					ay,
 					az,
@@ -491,7 +483,7 @@ function SweptCollisionModule.new(): SweptCollision
 					spanDuration,
 					effRadius
 				)
-				if hitOk and (tHit > 0 or rec.id ~= span.ignoreTargetId) and (tHit < bestT or (math.abs(tHit - bestT) <= 1e-6 and distSq < bestDistSq)) then
+				if hitOk and (tHit > 0 or rec.id ~= span.ignoreTargetId) and tHit < bestT then
 					local cHitX = rec.center.x + tvx * (tHit * spanDuration)
 					local cHitY = rec.center.y + tvy * (tHit * spanDuration)
 					local cHitZ = rec.center.z + tvz * (tHit * spanDuration)
@@ -511,7 +503,6 @@ function SweptCollisionModule.new(): SweptCollision
 					end
 
 					bestT = tHit
-					bestDistSq = distSq
 					bestKind = "Hitbox"
 					bestTargetId = rec.id
 					bestInstance = nil
@@ -524,7 +515,7 @@ function SweptCollisionModule.new(): SweptCollision
 					bestNormZ = nz
 				end
 			else
-				local hitOk, tHit, px, py, pz, qx, qy, qz, distSq = sweptCapsuleEntry(
+				local hitOk, tHit, px, py, pz, qx, qy, qz = sweptCapsuleEntry(
 					ax,
 					ay,
 					az,
@@ -543,7 +534,7 @@ function SweptCollisionModule.new(): SweptCollision
 					spanDuration,
 					effRadius
 				)
-				if hitOk and (tHit > 0 or rec.id ~= span.ignoreTargetId) and (tHit < bestT or (math.abs(tHit - bestT) <= 1e-6 and distSq < bestDistSq)) then
+				if hitOk and (tHit > 0 or rec.id ~= span.ignoreTargetId) and tHit < bestT then
 					local nx = px - qx
 					local ny = py - qy
 					local nz = pz - qz
@@ -560,7 +551,6 @@ function SweptCollisionModule.new(): SweptCollision
 					end
 
 					bestT = tHit
-					bestDistSq = distSq
 					bestKind = "Hitbox"
 					bestTargetId = rec.id
 					bestInstance = nil
@@ -590,6 +580,8 @@ function SweptCollisionModule.new(): SweptCollision
 		local rayDirZ = rayEndZ - az
 		local rayLen = math.sqrt(rayDirX * rayDirX + rayDirY * rayDirY + rayDirZ * rayDirZ)
 
+		-- Contract: the static pass trusts worldGrid. A static part moved or added after the bake is invisible here
+		-- until the grid is re-marked (clearStatic + markStaticPart).
 		local staticOccupied = worldGrid.isStaticOccupiedSegment(
 			ax,
 			ay,
@@ -606,12 +598,34 @@ function SweptCollisionModule.new(): SweptCollision
 		if shouldRayStatic or shouldRayDynamic then
 			local originVec = vector.create(ax, ay, az)
 			local dirVec = vector.create(rayDirX, rayDirY, rayDirZ)
-			local filter = if shouldRayStatic then worldGrid.getStaticFilter() else EMPTY_FILTER
-			local hookShape: CastShape? = (resolvedShape :: any) :: CastShape?
-			local castShapeArg: CastShape = (resolvedShape :: any) :: CastShape
-			local result: RaycastResult? = if raycastFn ~= nil
-				then raycastFn(originVec, dirVec, filter, hookShape, span.castSize)
-				else defaultCast(originVec, dirVec, castShapeArg, effShapeRadius, span.castSize, filter)
+			local dynamicFilter = worldGrid.getDynamicExclude()
+			local staticResult: RaycastResult? = nil
+			if shouldRayStatic then
+				staticResult = if raycastFn ~= nil
+					then raycastFn(originVec, dirVec, dynamicFilter, resolvedShape, span.castSize, effShapeRadius)
+					else defaultCast(originVec, dirVec, resolvedShape, effShapeRadius, span.castSize, dynamicFilter, false)
+			end
+			local dynamicResult: RaycastResult? = nil
+			if shouldRayDynamic and #dynamicFilter > 0 then
+				if raycastFn ~= nil then
+					dynamicResult = raycastFn(originVec, dirVec, EMPTY_FILTER, resolvedShape, span.castSize, effShapeRadius)
+					if dynamicResult ~= nil and not worldGrid.isDynamicInstance(dynamicResult.Instance) then
+						dynamicResult = nil
+					end
+				else
+					dynamicResult = defaultCast(originVec, dirVec, resolvedShape, effShapeRadius, span.castSize, dynamicFilter, true)
+				end
+			end
+			local result: RaycastResult? = staticResult
+			local resultIsDynamic = false
+			if dynamicResult ~= nil then
+				if staticResult == nil
+					or (dynamicResult.Position - Vector3.new(ax, ay, az)).Magnitude < (staticResult.Position - Vector3.new(ax, ay, az)).Magnitude
+				then
+					result = dynamicResult
+					resultIsDynamic = true
+				end
+			end
 
 			if result ~= nil then
 				local hitPos = result.Position
@@ -620,13 +634,11 @@ function SweptCollisionModule.new(): SweptCollision
 				local hdz = hitPos.Z - az
 				local hitDist = math.sqrt(hdx * hdx + hdy * hdy + hdz * hdz)
 				local tWorld = if segLen > 1e-6 then hitDist / segLen else 0
-				local distSq = hitDist * hitDist
 
-				if tWorld < bestT or (math.abs(tWorld - bestT) <= 1e-6 and distSq < bestDistSq) then
+				if tWorld < bestT then
 					local norm = result.Normal
-					local worldKind: Types.HitKind = if shouldRayStatic then "StaticWorld" else "DynamicWorld"
+					local worldKind: Types.HitKind = if resultIsDynamic then "DynamicWorld" else "StaticWorld"
 					bestT = tWorld
-					bestDistSq = distSq
 					bestKind = worldKind
 					bestTargetId = 0
 					bestInstance = result.Instance
@@ -643,7 +655,19 @@ function SweptCollisionModule.new(): SweptCollision
 
 		local resolvedKind: Types.HitKind? = bestKind
 		if resolvedKind == nil then
-			return fillResult(nil, nil, nil, nil, nil, nil, nil, nil, false, false)
+			return {
+				hit = nil,
+				continueSpan = nil,
+				newVelX = nil,
+				newVelY = nil,
+				newVelZ = nil,
+				newPosX = nil,
+				newPosY = nil,
+				newPosZ = nil,
+				consumePiercing = false,
+				consumeRicochet = false,
+				pierceCost = 1,
+			}
 		end
 
 		local finalKind: Types.HitKind = resolvedKind
@@ -652,77 +676,82 @@ function SweptCollisionModule.new(): SweptCollision
 
 		local hitCandidate: Types.HitCandidate = {
 			tHit = hitTime,
-			distanceSq = bestDistSq,
+			distanceSq = clampedT * clampedT * segLenSq,
 			hitKind = finalKind,
 			targetId = bestTargetId,
 			position = vector.create(bestPosX, bestPosY, bestPosZ),
 			normal = vector.create(bestNormX, bestNormY, bestNormZ),
 		}
 
+		local pierceCost = 1
 		local canPierce = false
+		local wallSkip = 0
 		if bit32.band(flags, Types.FlagBits.PIERCING) ~= 0 then
-			local pierceCost = PierceTable.cost(finalKind, bestTargetId, bestInstance, bestMaterial)
-			if pierceCost > 0 and pierceRemaining >= pierceCost then
+			pierceCost = PierceTable.cost(finalKind, bestTargetId, bestInstance, bestMaterial)
+			if THICKNESS_UNIT > 0 and bestInstance ~= nil and pierceCost > 0 and pierceCost <= pierceRemaining and segLen > 1e-6 then
+				local remain = segLen * (1 - clampedT)
+				if remain > 1e-6 then
+					wallSkip = wallThickness(bestInstance, bestPosX, bestPosY, bestPosZ, dirX, dirY, dirZ, remain)
+					local scale = wallSkip / THICKNESS_UNIT
+					if scale > 1 then
+						pierceCost = math.ceil(pierceCost * scale)
+					end
+				end
+			end
+			if pierceRemaining >= pierceCost then
 				canPierce = true
-				pendingPierceCost = pierceCost
 			end
 		end
 
 		local canRicochet = bit32.band(flags, Types.FlagBits.RICOCHET) ~= 0 and ricochetRemaining > 0
 
 		if not canPierce and not canRicochet then
-			return fillResult(hitCandidate, nil, nil, nil, nil, nil, nil, nil, false, false)
+			return {
+				hit = hitCandidate,
+				continueSpan = nil,
+				newVelX = nil,
+				newVelY = nil,
+				newVelZ = nil,
+				newPosX = nil,
+				newPosY = nil,
+				newPosZ = nil,
+				consumePiercing = false,
+				consumeRicochet = false,
+				pierceCost = 1,
+			}
 		end
 
-		local dtAdvance = math.min(eps, spanDuration * 0.25)
-		if dtAdvance <= 1e-9 then
-			dtAdvance = math.min(1e-6, spanDuration * 0.5)
-		end
-		local nextTime = hitTime + dtAdvance
-		if nextTime > span.tEnd then
-			nextTime = span.tEnd
-		end
+		local remainLen = segLen * (1 - clampedT)
+		local pierceStep = if segLen <= 1e-6 then 0
+			elseif canPierce and wallSkip > 0 then math.min(wallSkip + eps, remainLen)
+			else math.min(eps, remainLen * 0.5)
+		local dtAdvance = if segLen > 1e-6 then pierceStep * safeDur * invSegLen else math.min(1e-6, spanDuration * 0.5)
+		local nextTime = if clampedT >= 1 or (segLen > 1e-6 and pierceStep >= remainLen) then span.tEnd else math.min(hitTime + dtAdvance, span.tEnd)
 
-		local outVx: number? = nil
-		local outVy: number? = nil
-		local outVz: number? = nil
 		local outPx: number? = nil
 		local outPy: number? = nil
 		local outPz: number? = nil
 
 		if canRicochet and not canPierce then
-			local vInX = dirX * speedEst
-			local vInY = dirY * speedEst
-			local vInZ = dirZ * speedEst
-			local dotVN = vInX * bestNormX + vInY * bestNormY + vInZ * bestNormZ
-			outVx = vInX - 2 * dotVN * bestNormX
-			outVy = vInY - 2 * dotVN * bestNormY
-			outVz = vInZ - 2 * dotVN * bestNormZ
 			outPx = bestPosX + bestNormX * eps
 			outPy = bestPosY + bestNormY * eps
 			outPz = bestPosZ + bestNormZ * eps
 		end
 
 		if nextTime >= span.tEnd then
-			return fillResult(
-				hitCandidate,
-				nil,
-				outVx,
-				outVy,
-				outVz,
-				outPx,
-				outPy,
-				outPz,
-				canPierce,
-				not canPierce and canRicochet
-			)
-		end
-
-		local remFrac = (span.tEnd - nextTime) / safeDur
-		if remFrac < 0 then
-			remFrac = 0
-		elseif remFrac > 1 then
-			remFrac = 1
+			return {
+				hit = hitCandidate,
+				continueSpan = nil,
+				newVelX = nil,
+				newVelY = nil,
+				newVelZ = nil,
+				newPosX = outPx,
+				newPosY = outPy,
+				newPosZ = outPz,
+				consumePiercing = canPierce,
+				consumeRicochet = not canPierce and canRicochet,
+				pierceCost = pierceCost,
+			}
 		end
 
 		local nextSpan: SegmentSpan = if span == spanScratchA then spanScratchB else spanScratchA
@@ -735,40 +764,35 @@ function SweptCollisionModule.new(): SweptCollision
 		nextSpan.hasDynamicWorld = span.hasDynamicWorld
 
 		if canRicochet and not canPierce then
-			local rVx = outVx :: number
-			local rVy = outVy :: number
-			local rVz = outVz :: number
 			local axNext = bestPosX + bestNormX * eps
 			local ayNext = bestPosY + bestNormY * eps
 			local azNext = bestPosZ + bestNormZ * eps
-			local rdx = rVx * safeDur
-			local rdy = rVy * safeDur
-			local rdz = rVz * safeDur
 
 			nextSpan.ax = axNext
 			nextSpan.ay = ayNext
 			nextSpan.az = azNext
-			nextSpan.bx = axNext + rdx * remFrac
-			nextSpan.by = ayNext + rdy * remFrac
-			nextSpan.bz = azNext + rdz * remFrac
+			nextSpan.bx = axNext
+			nextSpan.by = ayNext
+			nextSpan.bz = azNext
 
-			return fillResult(
-				hitCandidate,
-				nextSpan,
-				rVx,
-				rVy,
-				rVz,
-				axNext,
-				ayNext,
-				azNext,
-				false,
-				true
-			)
+			return {
+				hit = hitCandidate,
+				continueSpan = nextSpan,
+				newVelX = nil,
+				newVelY = nil,
+				newVelZ = nil,
+				newPosX = axNext,
+				newPosY = ayNext,
+				newPosZ = azNext,
+				consumePiercing = false,
+				consumeRicochet = true,
+				pierceCost = pierceCost,
+			}
 		end
 
-		local startX = bestPosX + dirX * eps
-		local startY = bestPosY + dirY * eps
-		local startZ = bestPosZ + dirZ * eps
+		local startX = bestPosX + dirX * pierceStep
+		local startY = bestPosY + dirY * pierceStep
+		local startZ = bestPosZ + dirZ * pierceStep
 		nextSpan.ax = startX
 		nextSpan.ay = startY
 		nextSpan.az = startZ
@@ -776,18 +800,19 @@ function SweptCollisionModule.new(): SweptCollision
 		nextSpan.by = by
 		nextSpan.bz = bz
 
-		return fillResult(
-			hitCandidate,
-			nextSpan,
-			nil,
-			nil,
-			nil,
-			startX,
-			startY,
-			startZ,
-			true,
-			false
-		)
+		return {
+			hit = hitCandidate,
+			continueSpan = nextSpan,
+			newVelX = nil,
+			newVelY = nil,
+			newVelZ = nil,
+			newPosX = startX,
+			newPosY = startY,
+			newPosZ = startZ,
+			consumePiercing = true,
+			consumeRicochet = false,
+			pierceCost = pierceCost,
+		}
 	end
 
 	return self

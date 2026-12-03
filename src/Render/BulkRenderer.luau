@@ -27,7 +27,7 @@ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
 AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 SOFTWARE.
 ]]
 
@@ -35,11 +35,16 @@ local Types = require(script.Parent.Parent.Types)
 local ClosedFormLTI = require(script.Parent.Parent.Math.ClosedFormLTI)
 local EntityStoreModule = require(script.Parent.Parent.Core.EntityStore)
 
+export type LodTier = "HOT" | "WARM" | "COLD"
+export type WarmRenderMode = "Step" | "Compact"
+export type ColdRenderMode = "Step" | "Cull"
+
 export type BulkRenderer = {
 	container: Instance?,
 	template: BasePart?,
 	partByKey: { [number]: BasePart },
 	stampByKey: { [number]: number },
+	tierByKey: { [number]: LodTier },
 	frameStamp: number,
 	pool: { BasePart },
 	partsBatch: { Instance },
@@ -58,6 +63,15 @@ export type RenderOptions = {
 	frustumPad: number?,
 	tracerMode: ("Part" | "Beam")?,
 	parkCFrame: CFrame?,
+	bulkMoveChunk: number?,
+	lodDistance: number?,
+	warmDistance: number?,
+	coldDistance: number?,
+	warmStride: number?,
+	coldStride: number?,
+	warmMode: WarmRenderMode?,
+	coldMode: ColdRenderMode?,
+	warmScale: number?,
 }
 
 type Tracer = {
@@ -96,6 +110,15 @@ local function makeDefaultTemplate(): BasePart
 	return p
 end
 
+local function applyTemplateToBeam(beam: Beam, partTemplate: BasePart): ()
+	local width = partTemplate.Size.X
+	beam.Color = ColorSequence.new(partTemplate.Color)
+	beam.Width0 = width
+	beam.Width1 = width
+	beam.Transparency = NumberSequence.new(partTemplate.Transparency)
+	beam.LightEmission = if partTemplate.Material == Enum.Material.Neon then 1 else 0
+end
+
 local function makeTracer(template: BasePart?): Tracer
 	local tail = Instance.new("Attachment")
 	local head = Instance.new("Attachment")
@@ -106,12 +129,7 @@ local function makeTracer(template: BasePart?): Tracer
 	beam.Segments = 1
 	beam.Enabled = false
 	if template ~= nil then
-		local width = template.Size.X
-		beam.Color = ColorSequence.new(template.Color)
-		beam.Width0 = width
-		beam.Width1 = width
-		beam.Transparency = NumberSequence.new(template.Transparency)
-		beam.LightEmission = if template.Material == Enum.Material.Neon then 1 else 0
+		applyTemplateToBeam(beam, template)
 	end
 	local terrain = workspace.Terrain
 	tail.Parent = terrain
@@ -129,12 +147,32 @@ function BulkRendererModule.new(container: Instance?, template: BasePart?, optio
 	local frustumPad = if opts.frustumPad ~= nil and opts.frustumPad >= 0 then opts.frustumPad else 8
 	local beamMode = opts.tracerMode == "Beam"
 	local parkCF = if opts.parkCFrame ~= nil then opts.parkCFrame else CFrame.new(0, 100000, 0)
+	local chunkSize = if opts.bulkMoveChunk ~= nil and opts.bulkMoveChunk >= 1 then math.floor(opts.bulkMoveChunk) else 3000
+
+	local baseWarm = if opts.warmDistance ~= nil
+		then opts.warmDistance
+		elseif opts.lodDistance ~= nil then opts.lodDistance
+		else 250
+	local warmDist = if baseWarm > 0 then baseWarm else math.huge
+	local warmDistSq = if warmDist < math.huge then warmDist * warmDist else math.huge
+
+	local rawCold = if opts.coldDistance ~= nil then opts.coldDistance else math.max(warmDist * 2, cullDist * 0.5)
+	local coldDist = if rawCold > warmDist then rawCold else warmDist
+	local coldDistSq = if coldDist < math.huge then coldDist * coldDist else math.huge
+
+	local warmStride = if opts.warmStride ~= nil and opts.warmStride >= 1 then math.floor(opts.warmStride) else 2
+	local coldStride = if opts.coldStride ~= nil and opts.coldStride >= 1 then math.floor(opts.coldStride) else 4
+	local warmMode: WarmRenderMode = opts.warmMode or "Step"
+	local coldMode: ColdRenderMode = opts.coldMode or "Step"
+	local warmScale = if opts.warmScale ~= nil and opts.warmScale > 0 then opts.warmScale else 0.5
 
 	local parkSet: { [BasePart]: boolean } = {}
 	local trailResetOnWake: { [BasePart]: boolean } = {}
 	local trailsByPart: { [BasePart]: { Trail } } = {}
 	local tracerByKey: { [number]: Tracer } = {}
 	local tracerPool: { Tracer } = {}
+	local baseSizeByPart: { [BasePart]: Vector3 } = {}
+	local scaledPart: { [BasePart]: boolean } = {}
 
 	local function getPartTrails(part: BasePart): { Trail }
 		local cached = trailsByPart[part]
@@ -169,11 +207,30 @@ function BulkRendererModule.new(container: Instance?, template: BasePart?, optio
 		end
 	end
 
-	local self: BulkRenderer = {
+	local function classifyTier(dSq: number): LodTier
+		if dSq <= warmDistSq then
+			return "HOT"
+		elseif dSq <= coldDistSq then
+			return "WARM"
+		end
+		return "COLD"
+	end
+
+	local function shouldUpdateTier(tier: LodTier, slot: number, stamp: number): boolean
+		if tier == "HOT" then
+			return true
+		elseif tier == "WARM" then
+			return ((slot + stamp) % warmStride) == 0
+		end
+		return ((slot + stamp) % coldStride) == 0
+	end
+
+	local renderer: BulkRenderer = {
 		container = container,
 		template = resolvedTemplate,
 		partByKey = {},
 		stampByKey = {},
+		tierByKey = {},
 		frameStamp = 0,
 		pool = {},
 		partsBatch = {},
@@ -186,6 +243,26 @@ function BulkRendererModule.new(container: Instance?, template: BasePart?, optio
 		syncFromEntityStore = nil :: any,
 	}
 
+	local function getBaseSize(part: BasePart): Vector3
+		local cached = baseSizeByPart[part]
+		if typeof(cached) == "Vector3" then
+			return cached
+		end
+		local tpl = renderer.template
+		local sz = if tpl ~= nil then tpl.Size else part.Size
+		baseSizeByPart[part] = sz
+		return sz
+	end
+
+	local function applyPartScale(part: BasePart, scale: number): ()
+		local baseSz = getBaseSize(part)
+		local targetSz: Vector3 = if math.abs(scale - 1) < 1e-4 then baseSz else (baseSz * scale :: any)
+		if not (baseSz :: any):FuzzyEq(targetSz, 1e-6) or (typeof(part.Size) == "Vector3" and not (part.Size :: any):FuzzyEq(targetSz, 1e-6)) then
+			part.Size = targetSz
+		end
+		scaledPart[part] = math.abs(scale - 1) >= 1e-4
+	end
+
 	local function acquireTracer(key: number): Tracer
 		local existing = tracerByKey[key]
 		if existing ~= nil then
@@ -197,41 +274,57 @@ function BulkRendererModule.new(container: Instance?, template: BasePart?, optio
 			tracer = tracerPool[count]
 			tracerPool[count] = nil
 		else
-			tracer = makeTracer(self.template)
+			tracer = makeTracer(renderer.template)
 		end
 		tracerByKey[key] = tracer
 		return tracer
 	end
 
-	self.setContainer = function(parent: Instance?): ()
-		self.container = parent
-		for _, part in pairs(self.partByKey) do
+	renderer.setContainer = function(parent: Instance?): ()
+		renderer.container = parent
+		for _, part in pairs(renderer.partByKey) do
 			part.Parent = parent
 		end
-		for i = 1, #self.pool do
-			self.pool[i].Parent = parent
+		for i = 1, #renderer.pool do
+			renderer.pool[i].Parent = parent
 		end
 	end
 
-	self.setTemplate = function(partTemplate: BasePart?): ()
+	renderer.setTemplate = function(partTemplate: BasePart?): ()
 		if partTemplate ~= nil then
-			self.template = partTemplate
+			renderer.template = partTemplate
+			table.clear(baseSizeByPart)
+			for _, part in pairs(renderer.partByKey) do
+				baseSizeByPart[part] = partTemplate.Size
+				applyPartScale(part, 1)
+			end
+			for i = 1, #renderer.pool do
+				local p = renderer.pool[i]
+				baseSizeByPart[p] = partTemplate.Size
+				applyPartScale(p, 1)
+			end
+			for _, tracer in pairs(tracerByKey) do
+				applyTemplateToBeam(tracer.beam, partTemplate)
+			end
+			for i = 1, #tracerPool do
+				applyTemplateToBeam(tracerPool[i].beam, partTemplate)
+			end
 		end
 	end
 
-	self.acquirePart = function(key: number): BasePart?
-		local existing = self.partByKey[key]
+	renderer.acquirePart = function(key: number): BasePart?
+		local existing = renderer.partByKey[key]
 		if typeof(existing) ~= "nil" then
 			return existing
 		end
 		local part: BasePart
-		local pooledCount = #self.pool
+		local pooledCount = #renderer.pool
 		if pooledCount > 0 then
-			part = self.pool[pooledCount]
-			self.pool[pooledCount] = nil
+			part = renderer.pool[pooledCount]
+			renderer.pool[pooledCount] = nil
 			parkSet[part] = nil
 		else
-			local base = self.template
+			local base = renderer.template
 			if typeof(base) == "nil" then
 				return nil
 			end
@@ -240,23 +333,28 @@ function BulkRendererModule.new(container: Instance?, template: BasePart?, optio
 			part.CanCollide = false
 			part.CanTouch = false
 			part.CanQuery = false
-			part.Parent = self.container
+			part.Parent = renderer.container
 		end
 
+		baseSizeByPart[part] = if renderer.template ~= nil then renderer.template.Size else part.Size
+		applyPartScale(part, 1)
 		disableAndClearTrails(part)
 		trailResetOnWake[part] = true
-		self.partByKey[key] = part
+		renderer.partByKey[key] = part
 		return part
 	end
 
-	self.releasePart = function(key: number): ()
-		local part = self.partByKey[key]
+	renderer.releasePart = function(key: number): ()
+		local part = renderer.partByKey[key]
 		if typeof(part) ~= "nil" then
-			self.partByKey[key] = nil
+			renderer.partByKey[key] = nil
 			trailResetOnWake[part] = nil
+			if scaledPart[part] then
+				applyPartScale(part, 1)
+			end
 			disableAndClearTrails(part)
 			parkSet[part] = true
-			table.insert(self.pool, part)
+			table.insert(renderer.pool, part)
 		else
 			local tracer = tracerByKey[key]
 			if typeof(tracer) ~= "nil" then
@@ -266,37 +364,78 @@ function BulkRendererModule.new(container: Instance?, template: BasePart?, optio
 				table.insert(tracerPool, tracer)
 			end
 		end
-		self.stampByKey[key] = nil
+		renderer.stampByKey[key] = nil
+		renderer.tierByKey[key] = nil
 	end
 
-	self.clearAll = function(): ()
-		for key, part in pairs(self.partByKey) do
-			self.partByKey[key] = nil
-			self.stampByKey[key] = nil
+	renderer.clearAll = function(): ()
+		table.clear(parkSet)
+		for key, part in pairs(renderer.partByKey) do
+			renderer.partByKey[key] = nil
+			renderer.stampByKey[key] = nil
+			renderer.tierByKey[key] = nil
 			trailResetOnWake[part] = nil
+			if scaledPart[part] then
+				applyPartScale(part, 1)
+			end
 			disableAndClearTrails(part)
 			part.CFrame = parkCF
-			table.insert(self.pool, part)
+			table.insert(renderer.pool, part)
 		end
 		for key, tracer in pairs(tracerByKey) do
 			tracerByKey[key] = nil
-			self.stampByKey[key] = nil
+			renderer.stampByKey[key] = nil
+			renderer.tierByKey[key] = nil
 			tracer.on = false
 			tracer.beam.Enabled = false
 			table.insert(tracerPool, tracer)
 		end
-		table.clear(parkSet)
-		table.clear(self.partsBatch)
-		table.clear(self.cframesBatch)
+		table.clear(renderer.partsBatch)
+		table.clear(renderer.cframesBatch)
 	end
 
-	self.syncFromEntityStore = function(entityStore: EntityStoreModule.EntityStore, now: number): number
+	local function flushBatch(n: number): ()
+		local parts = renderer.partsBatch
+		local cfs = renderer.cframesBatch
+		for i = #parts, n + 1, -1 do
+			parts[i] = nil
+			cfs[i] = nil
+		end
+		workspace:BulkMoveTo(parts, cfs, Enum.BulkMoveMode.FireCFrameChanged)
+	end
+
+	local function applyTierVisuals(part: BasePart, tier: LodTier, prevTier: LodTier?): ()
+		if prevTier == tier then
+			return
+		end
+		if tier == "HOT" then
+			applyPartScale(part, 1)
+			if prevTier ~= nil then
+				trailResetOnWake[part] = true
+			end
+		elseif tier == "WARM" then
+			if warmMode == "Compact" then
+				applyPartScale(part, warmScale)
+				disableAndClearTrails(part)
+			else
+				applyPartScale(part, 1)
+			end
+		else
+			if scaledPart[part] then
+				applyPartScale(part, 1)
+			end
+			disableAndClearTrails(part)
+		end
+	end
+
+	renderer.syncFromEntityStore = function(entityStore: EntityStoreModule.EntityStore, now: number): number
 		local activeCount = entityStore.activeCount
-		self.frameStamp += 1
-		local stamp = self.frameStamp
-		local stampByKey = self.stampByKey
-		local partsBatch = self.partsBatch
-		local cframesBatch = self.cframesBatch
+		renderer.frameStamp += 1
+		local stamp = renderer.frameStamp
+		local stampByKey = renderer.stampByKey
+		local tierByKey = renderer.tierByKey
+		local partsBatch = renderer.partsBatch
+		local cframesBatch = renderer.cframesBatch
 		local batchCount = 0
 		local drawn = 0
 
@@ -323,7 +462,7 @@ function BulkRendererModule.new(container: Instance?, template: BasePart?, optio
 		end
 		local tracerLen = 2
 		if beamMode then
-			local tpl = self.template
+			local tpl = renderer.template
 			if typeof(tpl) ~= "nil" then
 				tracerLen = tpl.Size.Z
 			end
@@ -358,11 +497,14 @@ function BulkRendererModule.new(container: Instance?, template: BasePart?, optio
 					local pz = posNow.z
 
 					local inView = true
+					local tier: LodTier = "HOT"
 					if cull then
 						local dx = px - cpx
 						local dy = py - cpy
 						local dz = pz - cpz
-						if dx * dx + dy * dy + dz * dz > cullDistSq then
+						local dSq = dx * dx + dy * dy + dz * dz
+						tier = classifyTier(dSq)
+						if dSq > cullDistSq then
 							inView = false
 						elseif cullOffscreen then
 							local fwd = dx * lx + dy * ly + dz * lz
@@ -377,43 +519,78 @@ function BulkRendererModule.new(container: Instance?, template: BasePart?, optio
 					end
 
 					if inView then
-						local velNow = ClosedFormLTI.evalVel(vx0, vy0, vz0, gx, gy, gz, k, elapsed)
-						local dirX = velNow.x
-						local dirY = velNow.y
-						local dirZ = velNow.z
-						local dLenSq = dirX * dirX + dirY * dirY + dirZ * dirZ
 						local key = packKey(slot, buffer.readu32(entityStore.gen, off4))
 
 						if beamMode then
-							local tracer = acquireTracer(key)
+							if not shouldUpdateTier(tier, slot, stamp) and tracerByKey[key] ~= nil then
+								stampByKey[key] = stamp
+								tierByKey[key] = tier
+								drawn += 1
+							else
+								local velNow = ClosedFormLTI.evalVel(vx0, vy0, vz0, gx, gy, gz, k, elapsed)
+								local dirX = velNow.x
+								local dirY = velNow.y
+								local dirZ = velNow.z
+								local dLenSq = dirX * dirX + dirY * dirY + dirZ * dirZ
+								local tracer = acquireTracer(key)
+								stampByKey[key] = stamp
+								tierByKey[key] = tier
+								local headPos = Vector3.new(px, py, pz)
+								local tailPos = headPos
+								if dLenSq > 1e-12 then
+									local len = if tier == "WARM" and warmMode == "Compact" then tracerLen * warmScale else tracerLen
+									local scale = len / math.sqrt(dLenSq)
+									tailPos = Vector3.new(px - dirX * scale, py - dirY * scale, pz - dirZ * scale)
+								end
+								tracer.head.WorldPosition = headPos
+								tracer.tail.WorldPosition = tailPos
+								if not tracer.on then
+									tracer.on = true
+									tracer.beam.Enabled = true
+								end
+								drawn += 1
+							end
+						elseif tier == "COLD" and coldMode == "Cull" then
+							if typeof(renderer.partByKey[key]) ~= "nil" then
+								renderer.releasePart(key)
+							end
+						elseif not shouldUpdateTier(tier, slot, stamp) and typeof(renderer.partByKey[key]) ~= "nil" then
+							local existingPart: BasePart = renderer.partByKey[key]
+							local prevTier: LodTier? = tierByKey[key]
+							applyTierVisuals(existingPart, tier, prevTier)
 							stampByKey[key] = stamp
-							local headPos = Vector3.new(px, py, pz)
-							local tailPos = headPos
-							if dLenSq > 1e-12 then
-								local scale = tracerLen / math.sqrt(dLenSq)
-								tailPos = Vector3.new(px - dirX * scale, py - dirY * scale, pz - dirZ * scale)
-							end
-							tracer.head.WorldPosition = headPos
-							tracer.tail.WorldPosition = tailPos
-							if not tracer.on then
-								tracer.on = true
-								tracer.beam.Enabled = true
-							end
+							tierByKey[key] = tier
 							drawn += 1
 						else
-							local part = self.acquirePart(key)
+							local part = renderer.acquirePart(key)
 							if typeof(part) ~= "nil" then
+								local prevTier: LodTier? = tierByKey[key]
+								applyTierVisuals(part, tier, prevTier)
 								stampByKey[key] = stamp
+								tierByKey[key] = tier
 								local cf: CFrame
-								if dLenSq > 1e-12 then
-									cf = CFrame.lookAt(Vector3.new(px, py, pz), Vector3.new(px + dirX, py + dirY, pz + dirZ))
-								else
+								if tier == "COLD" then
 									cf = CFrame.new(px, py, pz)
+								else
+									local velNow = ClosedFormLTI.evalVel(vx0, vy0, vz0, gx, gy, gz, k, elapsed)
+									local dirX = velNow.x
+									local dirY = velNow.y
+									local dirZ = velNow.z
+									local dLenSq = dirX * dirX + dirY * dirY + dirZ * dirZ
+									if dLenSq > 1e-12 then
+										cf = CFrame.lookAt(Vector3.new(px, py, pz), Vector3.new(px + dirX, py + dirY, pz + dirZ))
+									else
+										cf = CFrame.new(px, py, pz)
+									end
 								end
 								batchCount += 1
 								partsBatch[batchCount] = part
 								cframesBatch[batchCount] = cf
 								drawn += 1
+								if batchCount >= chunkSize then
+									flushBatch(batchCount)
+									batchCount = 0
+								end
 							end
 						end
 					end
@@ -421,47 +598,42 @@ function BulkRendererModule.new(container: Instance?, template: BasePart?, optio
 			end
 		end
 
-		for key in pairs(self.partByKey) do
+		for key in pairs(renderer.partByKey) do
 			if stampByKey[key] ~= stamp then
-				self.releasePart(key)
+				renderer.releasePart(key)
 			end
 		end
 
 		for key in pairs(tracerByKey) do
 			if stampByKey[key] ~= stamp then
-				self.releasePart(key)
+				renderer.releasePart(key)
 			end
 		end
 
-		for part in pairs(parkSet) do
-			if typeof(part) ~= "nil" then
-				batchCount += 1
-				partsBatch[batchCount] = part
-				cframesBatch[batchCount] = parkCF
+		for part: BasePart in pairs(parkSet) do
+			batchCount += 1
+			partsBatch[batchCount] = part
+			cframesBatch[batchCount] = parkCF
+			if batchCount >= chunkSize then
+				flushBatch(batchCount)
+				batchCount = 0
 			end
 		end
 		table.clear(parkSet)
 
-		for i = #partsBatch, batchCount + 1, -1 do
-			partsBatch[i] = nil
-			cframesBatch[i] = nil
-		end
-
 		if batchCount > 0 then
-			workspace:BulkMoveTo(partsBatch, cframesBatch, Enum.BulkMoveMode.FireCFrameChanged)
+			flushBatch(batchCount)
 		end
 
-		for part in pairs(trailResetOnWake) do
-			if typeof(part) ~= "nil" then
-				enableAndClearTrails(part)
-			end
+		for part: BasePart in pairs(trailResetOnWake) do
+			enableAndClearTrails(part)
 		end
 		table.clear(trailResetOnWake)
 
 		return drawn
 	end
 
-	return self
+	return renderer
 end
 
 return BulkRendererModule

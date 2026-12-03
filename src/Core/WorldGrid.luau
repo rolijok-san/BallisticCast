@@ -30,7 +30,6 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ]]
-
 export type DynamicWorldPart = {
 	id: number,
 	instance: BasePart,
@@ -42,7 +41,8 @@ export type WorldGrid = {
 	occupiedCells: { [number]: boolean },
 	dynamicParts: { [number]: DynamicWorldPart },
 	dynamicList: { DynamicWorldPart },
-	staticFilterInstances: { Instance },
+	dynamicInstances: { Instance },
+	dynamicSet: { [Instance]: boolean },
 	version: number,
 	markStaticBounds: (minPos: vector, maxPos: vector, padding: number?) -> (),
 	markStaticPart: (part: BasePart, padding: number?) -> (),
@@ -59,7 +59,8 @@ export type WorldGrid = {
 	registerDynamicPart: (id: number, part: BasePart) -> (),
 	unregisterDynamicPart: (id: number) -> (),
 	getDynamicParts: () -> { DynamicWorldPart },
-	getStaticFilter: () -> { Instance },
+	getDynamicExclude: () -> { Instance },
+	isDynamicInstance: (inst: Instance) -> boolean,
 }
 
 local WorldGridModule = {}
@@ -85,7 +86,8 @@ function WorldGridModule.new(cellSize: number): WorldGrid
 		occupiedCells = {},
 		dynamicParts = {},
 		dynamicList = {},
-		staticFilterInstances = {},
+		dynamicInstances = {},
+		dynamicSet = {},
 		version = 0,
 		markStaticBounds = nil :: any,
 		markStaticPart = nil :: any,
@@ -94,14 +96,19 @@ function WorldGridModule.new(cellSize: number): WorldGrid
 		registerDynamicPart = nil :: any,
 		unregisterDynamicPart = nil :: any,
 		getDynamicParts = nil :: any,
-		getStaticFilter = nil :: any,
+		getDynamicExclude = nil :: any,
+		isDynamicInstance = nil :: any,
 	}
 
 	local function rebuildDynamicList(): ()
 		self.version += 1
 		table.clear(self.dynamicList)
+		table.clear(self.dynamicInstances)
+		table.clear(self.dynamicSet)
 		for _, entry in pairs(self.dynamicParts) do
 			table.insert(self.dynamicList, entry)
+			table.insert(self.dynamicInstances, entry.instance)
+			self.dynamicSet[entry.instance] = true
 		end
 	end
 
@@ -166,6 +173,7 @@ function WorldGridModule.new(cellSize: number): WorldGrid
 		local maxZ = (if az > bz then az else bz) + pad
 
 		local inv = self.invCellSize
+		local size = self.cellSize
 		local ix0 = math.floor(minX * inv)
 		local iy0 = math.floor(minY * inv)
 		local iz0 = math.floor(minZ * inv)
@@ -174,13 +182,129 @@ function WorldGridModule.new(cellSize: number): WorldGrid
 		local iz1 = math.floor(maxZ * inv)
 
 		local occupied = self.occupiedCells
-		for ix = ix0, ix1 do
-			for iy = iy0, iy1 do
-				for iz = iz0, iz1 do
-					if occupied[hashCell(ix, iy, iz)] == true then
-						return true
+
+		-- Dilation radius: any cell whose box lies within `pad` of the
+		-- segment is within Chebyshev distance 1 + ceil(pad / cellSize) of
+		-- some cell the segment passes through, so the dilated DDA visit
+		-- set below is a superset of the padded-segment cell set.
+		local r = 1 + math.ceil(pad * inv)
+		local dilaSpan = 2 * r + 1
+		local dilaCost = dilaSpan * dilaSpan * dilaSpan
+
+		local spanX = ix1 - ix0 + 1
+		local spanY = iy1 - iy0 + 1
+		local spanZ = iz1 - iz0 + 1
+
+		if spanX * spanY * spanZ <= dilaCost then
+			-- Small bounding box (the common substep case): a direct AABB
+			-- scan is cheaper than even a single dilated DDA step.
+			for ix = ix0, ix1 do
+				for iy = iy0, iy1 do
+					for iz = iz0, iz1 do
+						if occupied[hashCell(ix, iy, iz)] == true then
+							return true
+						end
 					end
 				end
+			end
+
+			return false
+		end
+
+		-- Long segment: Amanatides & Woo grid traversal (DDA) from a to b,
+		-- checking the dilated neighborhood of each visited cell. Caps the
+		-- cost at O(cells crossed) instead of O(cells in the bounding box),
+		-- which the AABB scan above cannot do for long diagonal casts.
+		local dx = bx - ax
+		local dy = by - ay
+		local dz = bz - az
+
+		local ix = math.floor(ax * inv)
+		local iy = math.floor(ay * inv)
+		local iz = math.floor(az * inv)
+
+		local stepX = 0
+		local stepY = 0
+		local stepZ = 0
+		local tDeltaX = math.huge
+		local tDeltaY = math.huge
+		local tDeltaZ = math.huge
+		local tMaxX = math.huge
+		local tMaxY = math.huge
+		local tMaxZ = math.huge
+
+		if dx > 0 then
+			stepX = 1
+			tDeltaX = size / dx
+			tMaxX = ((ix + 1) * size - ax) / dx
+		elseif dx < 0 then
+			stepX = -1
+			tDeltaX = size / -dx
+			tMaxX = (ix * size - ax) / dx
+		end
+		if dy > 0 then
+			stepY = 1
+			tDeltaY = size / dy
+			tMaxY = ((iy + 1) * size - ay) / dy
+		elseif dy < 0 then
+			stepY = -1
+			tDeltaY = size / -dy
+			tMaxY = (iy * size - ay) / dy
+		end
+		if dz > 0 then
+			stepZ = 1
+			tDeltaZ = size / dz
+			tMaxZ = ((iz + 1) * size - az) / dz
+		elseif dz < 0 then
+			stepZ = -1
+			tDeltaZ = size / -dz
+			tMaxZ = (iz * size - az) / dz
+		end
+
+		while true do
+			-- Check the dilated neighborhood of the current cell.
+			local cx0 = ix - r
+			local cy0 = iy - r
+			local cz0 = iz - r
+			local cx1 = ix + r
+			local cy1 = iy + r
+			local cz1 = iz + r
+
+			for cx = cx0, cx1 do
+				for cy = cy0, cy1 do
+					for cz = cz0, cz1 do
+						if occupied[hashCell(cx, cy, cz)] == true then
+							return true
+						end
+					end
+				end
+			end
+
+			-- Advance along the axis with the nearest boundary crossing.
+			if tMaxX < tMaxY then
+				if tMaxX < tMaxZ then
+					if tMaxX > 1 then
+						return false
+					end
+					ix += stepX
+					tMaxX += tDeltaX
+				elseif tMaxZ > 1 then
+					return false
+				else
+					iz += stepZ
+					tMaxZ += tDeltaZ
+				end
+			elseif tMaxY < tMaxZ then
+				if tMaxY > 1 then
+					return false
+				end
+				iy += stepY
+				tMaxY += tDeltaY
+			elseif tMaxZ > 1 then
+				return false
+			else
+				iz += stepZ
+				tMaxZ += tDeltaZ
 			end
 		end
 
@@ -206,12 +330,13 @@ function WorldGridModule.new(cellSize: number): WorldGrid
 		return self.dynamicList
 	end
 
-	self.getStaticFilter = function(): { Instance }
-		table.clear(self.staticFilterInstances)
-		for i = 1, #self.dynamicList do
-			self.staticFilterInstances[i] = self.dynamicList[i].instance
-		end
-		return self.staticFilterInstances
+	-- Instances the static cast must exclude. Rebuilt only when the dynamic registry changes.
+	self.getDynamicExclude = function(): { Instance }
+		return self.dynamicInstances
+	end
+
+	self.isDynamicInstance = function(inst: Instance): boolean
+		return self.dynamicSet[inst] == true
 	end
 
 	return self

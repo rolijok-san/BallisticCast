@@ -15,20 +15,15 @@ o888bood8P'  o88o     o8888o o888ooooood8 o888ooooood8 o888o 8""88888P'      o88
 
 local ClosedFormLTI = {}
 
--- Exact IEEE-754 binary64 machine epsilon: 2^-52 via ldexp.
-local EPS_MACH = math.ldexp(1, -52)
+local KT_SERIES = 0.04
 
---[[
-Reminder bounds for cubic Taylor series on u = k * t > 0:
+local function phi1(u: number): number
+	return 1 + u * (-1 / 2 + u * (1 / 6 + u * (-1 / 24 + u * (1 / 120 + u * (-1 / 720 + u * (1 / 5040 + u * (-1 / 40320)))))))
+end
 
-exp(-u)  approx 1 - u + u^2/2 - u^3/6      => |R_3| <= u^4 / 24  <= EPS_MACH  => u <= (24 * EPS_MACH)^(1/4)
-phi1(u)  approx 1 - u/2 + u^2/6 - u^3/24   => |R_3| <= u^4 / 120 <= EPS_MACH  => u <= (120 * EPS_MACH)^(1/4)
-
-Note: These bound the series truncation remainder on the dimensionless argument u,
-not end-to-end relative ULP accuracy of the full position/velocity sum when scaled by large terms.
-]]-- 
-local KT_EXP_THRESHOLD = (24 * EPS_MACH) ^ 0.25
-local KT_PHI1_THRESHOLD = (120 * EPS_MACH) ^ 0.25
+local function psi(u: number): number
+	return 1 / 2 + u * (-1 / 6 + u * (1 / 24 + u * (-1 / 120 + u * (1 / 720 + u * (-1 / 5040 + u * (1 / 40320 + u * (-1 / 362880)))))))
+end
 
 local function evalPosAxis(
 	p0: number,
@@ -42,34 +37,16 @@ local function evalPosAxis(
 	end
 
 	local effK = if k > 0 then k else 0
-	-- Under bounded elapsed time t, effK <= EPS_MACH keeps effK * t negligible so drag is omitted.
-	if effK <= EPS_MACH then
+	local kt = effK * t
+
+	if kt < KT_SERIES then
 		local a0 = g - effK * v0
-		local t2 = t * t
-		local t3 = t2 * t
-		local t4 = t3 * t
-		return p0
-			+ v0 * t
-			+ 0.5 * a0 * t2
-		- (effK / 6) * a0 * t3
-			+ ((effK * effK) / 24) * a0 * t4
+		return p0 + v0 * t + a0 * t * t * psi(kt)
 	end
 
-	local kt = effK * t
 	local invK = 1 / effK
 	local gOverK = g * invK
-	local vDiff = v0 - gOverK
-
-	if kt < KT_PHI1_THRESHOLD then
-		local u = kt
-		local u2 = u * u
-		local u3 = u2 * u
-		local phi1 = 1 - 0.5 * u + (u2 / 6) - (u3 / 24)
-		return p0 + vDiff * (t * phi1) + gOverK * t
-	end
-
-	local oneMinusExp = 1 - math.exp(-kt)
-	return p0 + vDiff * (oneMinusExp * invK) + gOverK * t
+	return p0 + (v0 - gOverK) * ((1 - math.exp(-kt)) * invK) + gOverK * t
 end
 
 local function evalVelAxis(
@@ -83,29 +60,14 @@ local function evalVelAxis(
 	end
 
 	local effK = if k > 0 then k else 0
-	if effK <= EPS_MACH then
-		local a0 = g - effK * v0
-		local t2 = t * t
-		local t3 = t2 * t
-		return v0
-			+ a0 * t
-		- 0.5 * effK * a0 * t2
-			+ ((effK * effK) / 6) * a0 * t3
-	end
-
 	local kt = effK * t
-	local vTerm = g / effK
-	local vDiff = v0 - vTerm
 
-	if kt < KT_EXP_THRESHOLD then
-		local u = kt
-		local u2 = u * u
-		local u3 = u2 * u
-		local expNeg = 1 - u + 0.5 * u2 - (u3 / 6)
-		return vTerm + vDiff * expNeg
+	if kt < KT_SERIES then
+		return v0 + (g - effK * v0) * t * phi1(kt)
 	end
 
-	return vTerm + vDiff * math.exp(-kt)
+	local vTerm = g / effK
+	return vTerm + (v0 - vTerm) * math.exp(-kt)
 end
 
 function ClosedFormLTI.evalPos(
@@ -121,7 +83,7 @@ function ClosedFormLTI.evalPos(
 	k: number,
 	t: number
 ): vector
-	if t > 0 and k > EPS_MACH and (k * t) >= KT_PHI1_THRESHOLD then
+	if t > 0 and k > 0 and (k * t) >= KT_SERIES then
 		local invK = 1 / k
 		local f = (1 - math.exp(-(k * t))) * invK
 		local gxk = gx * invK
@@ -150,7 +112,7 @@ function ClosedFormLTI.evalVel(
 	k: number,
 	t: number
 ): vector
-	if t > 0 and k > EPS_MACH and (k * t) >= KT_EXP_THRESHOLD then
+	if t > 0 and k > 0 and (k * t) >= KT_SERIES then
 		local invK = 1 / k
 		local e = math.exp(-(k * t))
 		local tx = gx * invK

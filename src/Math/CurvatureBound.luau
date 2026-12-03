@@ -12,6 +12,10 @@ o888bood8P'  o88o     o8888o o888ooooood8 o888ooooood8 o888o 8""88888P'      o88
 
     Chord length capping and sagitta step bounds
 
+    Sagitta bound: a substep of length h on a path with acceleration bound A deviates from its chord by at most A * h^2 / 8,
+    so splits = ceil(sqrt(A * dt^2 / (8 * sagittaEpsilon))) keeps every chord within sagittaEpsilon, unless maxSplits caps it.
+    The README section Error bound adds the f32 vector and WireCodec rounding terms to this one.
+
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights

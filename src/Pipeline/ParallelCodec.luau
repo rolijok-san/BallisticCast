@@ -18,13 +18,13 @@ o888bood8P'  o88o     o8888o o888ooooood8 o888ooooood8 o888o 8""88888P'      o88
       ping floor              : 0.29 ms
     Every message therefore carries buffers only; tables exist solely inside the worker VM.
 
-    HEADER (f64 slots, 8 bytes each, 17 slots, 136 bytes):
+    HEADER (f64 slots, 8 bytes each, 18 slots, 144 bytes):
       0 tickId | 1 dt | 2 now | 3 pierceCap | 4 ricochetCap | 5 reentryEpsilon | 6 projRadius
       7 maxChordLength | 8 sagittaEpsilon | 9 maxSplits | 10 hitboxCellSize | 11 worldCellSize | 12 sweepDt
-      13 defaultCastShapeId (0 Raycast, 1 Spherecast, 2 Blockcast) | 14 defaultSizeX | 15 defaultSizeY | 16 defaultSizeZ
+      13 defaultCastShapeId (Types.CastShapeId) | 14 defaultSizeX | 15 defaultSizeY | 16 defaultSizeZ | 17 version
 
     JOB RECORD (116 bytes, one per projectile span):
-       0 u32 slot | 4 u32 gen | 8 u32 ignoreTarget | 12 u16 flags | 14 u8 castShapeId | 15 u8 reserved
+       0 u32 slot | 4 u32 gen | 8 u32 ignoreTarget | 12 u16 flags | 14 u8 castShapeId | 15 u8 version
       16 f64 tBase | 24 f64 tStart | 32 f64 tEnd
       40 f64 x0 | 48 f64 y0 | 56 f64 z0 | 64 f64 vx0 | 72 f64 vy0 | 80 f64 vz0
       88 f32 drag | 92 f32 gravX | 96 f32 gravY | 100 f32 gravZ
@@ -40,9 +40,10 @@ o888bood8P'  o88o     o8888o o888ooooood8 o888ooooood8 o888o 8""88888P'      o88
     static raycast exclusion filter. Both are re-sent to an Actor only when WorldGrid.version differs from the version
     that Actor last received.
 
-    RESULT BUFFER: 8 byte header (u32 recordCount, u32 hitCount), recordCount x 72 byte slot records, hitCount x 72 byte hits.
-      slot record: 0 u32 slot | 4 u32 gen | 8 u8 bits (1 expired, 2 rebased) | 9 u8 pierceUsed | 10 u8 ricochetUsed
-                   11 u8 hitCount | 16 f64 baseX baseY baseZ velX velY velZ tBase
+    RESULT BUFFER: 12 byte header (u32 recordCount, u32 hitCount, u32 version), recordCount x 72 byte slot records, hitCount x 72 byte hits.
+      slot record: 0 u32 slot | 4 u32 gen | 8 u8 bits (1 expired, 2 rebased, 4 terminated, 8 settled) | 9 u8 reserved
+                   10 u16 pierceUsed | 12 u16 ricochetUsed | 14 u16 hitCount | 16 f64 baseX baseY baseZ velX velY velZ tBase
+                   (endX/Y/Z are not transmitted: unpack sets them to base when rebased, else 0)
       hit record : 0 u32 kind (1 Hitbox, 2 StaticWorld, 3 DynamicWorld) | 4 u32 targetId | 8 f64 tHit | 16 f64 distanceSq
                    24 f64 px py pz | 48 f64 nx ny nz
       Slots with no hit, no rebase and no expiry are omitted; applying them is a no-op, so the serial apply cost scales
@@ -81,19 +82,15 @@ local JOB_STRIDE = 116
 local HITBOX_STRIDE = 96
 local RESULT_STRIDE = 72
 local HIT_STRIDE = 72
-local RESULT_HEADER = 8
-local HEADER_BYTES = 136
+local RESULT_HEADER = 12
+local HEADER_BYTES = 144
+local VERSION = 2
+local MAX_U16 = 65535
 
 local HIT_KIND_NAMES = table.freeze({
 	"Hitbox" :: Types.HitKind,
 	"StaticWorld" :: Types.HitKind,
 	"DynamicWorld" :: Types.HitKind,
-})
-
-local CAST_SHAPE_NAMES = table.freeze({
-	[0] = "Raycast" :: SweptCollisionModule.CastShape,
-	[1] = "Spherecast" :: SweptCollisionModule.CastShape,
-	[2] = "Blockcast" :: SweptCollisionModule.CastShape,
 })
 
 local ARRAY_KEYS: { string } = table.freeze({
@@ -129,28 +126,31 @@ local function hitKindToId(kind: Types.HitKind): number
 	return 0
 end
 
+local warnedBlockNoSize = false
+
 local function shapeToId(shape: SweptCollisionModule.CastShape?, radius: number, size: vector?): number
+	if shape == "Blockcast" and size == nil and not warnedBlockNoSize then
+		warnedBlockNoSize = true
+		warn("BallisticCast: Blockcast without castSize, resolving by projectile radius")
+	end
 	if shape == "Blockcast" and size ~= nil then
-		return 2
+		return Types.CastShapeId.Blockcast
 	end
 	if shape == "Raycast" then
-		return 0
+		return Types.CastShapeId.Raycast
 	end
 	if shape == "Spherecast" then
-		return 1
+		return Types.CastShapeId.Spherecast
 	end
-	return if radius > 0 then 1 else 0
+	return if radius > 0 then Types.CastShapeId.Spherecast else Types.CastShapeId.Raycast
 end
 
-local function idToShape(id: number, radius: number, size: vector?): SweptCollisionModule.CastShape
-	if id == 2 and size ~= nil then
-		return "Blockcast" :: SweptCollisionModule.CastShape
-	end
-	local mapped: SweptCollisionModule.CastShape? = CAST_SHAPE_NAMES[id]
-	if mapped ~= nil and mapped ~= "Blockcast" then
-		return (mapped :: any) :: SweptCollisionModule.CastShape
-	end
-	return (if radius > 0 then "Spherecast" else "Raycast") :: SweptCollisionModule.CastShape
+local function isSizeComponent(v: number): boolean
+	return v == v and math.abs(v) < math.huge
+end
+
+local function assertHeader(hdr: buffer): ()
+	assert(buffer.len(hdr) == HEADER_BYTES and buffer.readf64(hdr, 136) == VERSION, "ParallelCodec: header version or length mismatch")
 end
 
 function Codec.packHeader(
@@ -188,6 +188,7 @@ function Codec.packHeader(
 	buffer.writef64(b, 112, if defaultCastSize ~= nil then defaultCastSize.x else 0)
 	buffer.writef64(b, 120, if defaultCastSize ~= nil then defaultCastSize.y else 0)
 	buffer.writef64(b, 128, if defaultCastSize ~= nil then defaultCastSize.z else 0)
+	buffer.writef64(b, 136, VERSION)
 	return b
 end
 
@@ -197,11 +198,24 @@ function Codec.applyHeader(
 	hitboxGrid: HitboxGridModule.HitboxGrid,
 	worldGrid: WorldGridModule.WorldGrid
 ): number
+	assertHeader(hdr)
+	local hbCell = buffer.readf64(hdr, 80)
+	local wCell = buffer.readf64(hdr, 88)
+	assert(hbCell > 0 and hbCell < math.huge and wCell > 0 and wCell < math.huge, "ParallelCodec: invalid cell size")
+	local projRad = buffer.readf64(hdr, 48)
+	local shapeId = buffer.readf64(hdr, 104)
+	local sx = buffer.readf64(hdr, 112)
+	local sy = buffer.readf64(hdr, 120)
+	local sz = buffer.readf64(hdr, 128)
+	assert(projRad >= 0 and projRad < math.huge and isSizeComponent(sx) and isSizeComponent(sy) and isSizeComponent(sz), "ParallelCodec: invalid cast radius or size")
+	local hasSize = math.abs(sx) > 0 or math.abs(sy) > 0 or math.abs(sz) > 0
+	local sizeVec: vector? = if hasSize then vector.create(sx, sy, sz) else nil
+	local shape: SweptCollisionModule.CastShape = (Types.CastShapeName[shapeId :: any] :: any) :: SweptCollisionModule.CastShape
+	assert(shapeId == 1 or shapeId == 2 or shapeId == 3, "ParallelCodec: invalid cast shape")
+	assert(shape ~= "Blockcast" or sizeVec ~= nil, "ParallelCodec: invalid cast shape")
 	stepper.maxChordLength = buffer.readf64(hdr, 56)
 	stepper.sagittaEpsilon = buffer.readf64(hdr, 64)
 	stepper.maxSplits = buffer.readf64(hdr, 72)
-	local hbCell = buffer.readf64(hdr, 80)
-	local wCell = buffer.readf64(hdr, 88)
 	if hitboxGrid.cellSize ~= hbCell then
 		hitboxGrid.cellSize = hbCell
 		hitboxGrid.invCellSize = 1 / hbCell
@@ -210,17 +224,8 @@ function Codec.applyHeader(
 		worldGrid.cellSize = wCell
 		worldGrid.invCellSize = 1 / wCell
 	end
-	if buffer.len(hdr) >= HEADER_BYTES then
-		local projRad = buffer.readf64(hdr, 48)
-		local shapeId = buffer.readf64(hdr, 104)
-		local sx = buffer.readf64(hdr, 112)
-		local sy = buffer.readf64(hdr, 120)
-		local sz = buffer.readf64(hdr, 128)
-		local hasSize = shapeId == 2 or math.abs(sx) > 0 or math.abs(sy) > 0 or math.abs(sz) > 0
-		local sizeVec: vector? = if hasSize then vector.create(sx, sy, sz) else nil
-		stepper.defaultCastSize = sizeVec
-		stepper.defaultCastShape = idToShape(shapeId, projRad, sizeVec)
-	end
+	stepper.defaultCastSize = sizeVec
+	stepper.defaultCastShape = shape
 	return buffer.readf64(hdr, 96)
 end
 
@@ -231,7 +236,8 @@ function Codec.packJobs(
 	tPrev: number,
 	tCurr: number,
 	castShape: SweptCollisionModule.CastShape?,
-	castSize: vector?
+	castSize: vector?,
+	projRadius: number
 ): (buffer?, number)
 	local cap = toDense - fromDense
 	if cap <= 0 then
@@ -254,10 +260,6 @@ function Codec.packJobs(
 	local flagsBuf = entityStore.flags
 	local genBuf = entityStore.gen
 	local lastHitBuf = entityStore.lastHitTarget
-	local shapeId = shapeToId(castShape, 0, castSize)
-	local sx = if castSize ~= nil then castSize.x else 0
-	local sy = if castSize ~= nil then castSize.y else 0
-	local sz = if castSize ~= nil then castSize.z else 0
 
 	local n = 0
 	for d = fromDense, toDense - 1 do
@@ -271,11 +273,17 @@ function Codec.packJobs(
 			local segEnd = if tCurr < endTime then tCurr else endTime
 			if segEnd > segStart then
 				local o = n * JOB_STRIDE
+				local size: vector? = entityStore.castSizes[slot] or castSize
+				local shapeId = shapeToId((entityStore.castShapes[slot] or castShape) :: SweptCollisionModule.CastShape?, projRadius, size)
+				local sx = if size ~= nil then size.x else 0
+				local sy = if size ~= nil then size.y else 0
+				local sz = if size ~= nil then size.z else 0
 				buffer.writeu32(out, o, slot)
 				buffer.writeu32(out, o + 4, buffer.readu32(genBuf, off4))
 				buffer.writeu32(out, o + 8, buffer.readu32(lastHitBuf, off4))
 				buffer.writeu16(out, o + 12, buffer.readu16(flagsBuf, slot * 2))
 				buffer.writeu8(out, o + 14, shapeId)
+				buffer.writeu8(out, o + 15, VERSION)
 				buffer.writef64(out, o + 16, startTime)
 				buffer.writef64(out, o + 24, segStart)
 				buffer.writef64(out, o + 32, segEnd)
@@ -330,6 +338,8 @@ function Codec.decodeJob(
 	n: number,
 	hdr: buffer
 ): StepperModule.WorkerBatchJob
+	assertHeader(hdr)
+	assert(buffer.len(buf) == n * JOB_STRIDE, "ParallelCodec: job buffer length mismatch")
 	local job: any = scratch.job
 	job.tickId = buffer.readf64(hdr, 0)
 	job.dt = buffer.readf64(hdr, 8)
@@ -338,12 +348,6 @@ function Codec.decodeJob(
 	job.ricochetCap = buffer.readf64(hdr, 32)
 	job.reentryEpsilon = buffer.readf64(hdr, 40)
 	local projRad = buffer.readf64(hdr, 48)
-	local hdrShapeId = if buffer.len(hdr) >= HEADER_BYTES then buffer.readf64(hdr, 104) else -1
-	local hdrSx = if buffer.len(hdr) >= HEADER_BYTES then buffer.readf64(hdr, 112) else 0
-	local hdrSy = if buffer.len(hdr) >= HEADER_BYTES then buffer.readf64(hdr, 120) else 0
-	local hdrSz = if buffer.len(hdr) >= HEADER_BYTES then buffer.readf64(hdr, 128) else 0
-	local hasSizePayload = buffer.len(buf) >= n * JOB_STRIDE
-	local dynamicBit = 16
 
 	local slots: { number } = job.slots
 	local gens: { number } = job.gens
@@ -376,15 +380,17 @@ function Codec.decodeJob(
 	for i = 1, n do
 		local o = (i - 1) * JOB_STRIDE
 		local flags = buffer.readu16(buf, o + 12)
-		local rawShapeId = buffer.readu8(buf, o + 14)
-		local shapeId = if rawShapeId <= 2 then rawShapeId elseif hdrShapeId >= 0 then hdrShapeId else 0
-		local sx = if hasSizePayload then buffer.readf32(buf, o + 104) else hdrSx
-		local sy = if hasSizePayload then buffer.readf32(buf, o + 108) else hdrSy
-		local sz = if hasSizePayload then buffer.readf32(buf, o + 112) else hdrSz
-		local hasBox = shapeId == 2 or math.abs(sx) > 0 or math.abs(sy) > 0 or math.abs(sz) > 0
+		assert(buffer.readu8(buf, o + 15) == VERSION, "ParallelCodec: job record version mismatch")
+		local sx = buffer.readf32(buf, o + 104)
+		local sy = buffer.readf32(buf, o + 108)
+		local sz = buffer.readf32(buf, o + 112)
+		assert(isSizeComponent(sx) and isSizeComponent(sy) and isSizeComponent(sz), "ParallelCodec: invalid cast size")
+		local hasBox = math.abs(sx) > 0 or math.abs(sy) > 0 or math.abs(sz) > 0
 		local sizeVec: vector? = if hasBox then vector.create(sx, sy, sz) else nil
-		local resolvedShape: SweptCollisionModule.CastShape =
-			(idToShape(shapeId, projRad, sizeVec) :: any) :: SweptCollisionModule.CastShape
+		local shapeId = buffer.readu8(buf, o + 14)
+		local resolvedShape: SweptCollisionModule.CastShape = (Types.CastShapeName[shapeId :: any] :: any) :: SweptCollisionModule.CastShape
+		assert(shapeId == 1 or shapeId == 2 or shapeId == 3, "ParallelCodec: invalid cast shape")
+		assert(resolvedShape ~= "Blockcast" or sizeVec ~= nil, "ParallelCodec: invalid cast shape")
 
 		local tBase = buffer.readf64(buf, o + 16)
 		local tStart = buffer.readf64(buf, o + 24)
@@ -406,7 +412,7 @@ function Codec.decodeJob(
 		gens[i] = buffer.readu32(buf, o + 4)
 		ignoreTargets[i] = buffer.readu32(buf, o + 8)
 		flagsList[i] = flags
-		hasDynamicList[i] = bit32.band(flags, dynamicBit) ~= 0
+		hasDynamicList[i] = bit32.band(flags, Types.FlagBits.DYNAMIC_WORLD) ~= 0
 		projRadii[i] = projRad
 		castShapes[i] = resolvedShape
 		castSizes[i] = sizeVec
@@ -468,6 +474,7 @@ function Codec.packHitboxes(hitboxGrid: HitboxGridModule.HitboxGrid): (buffer, n
 		buffer.writef64(out, o + 72, v.y)
 		buffer.writef64(out, o + 80, v.z)
 		buffer.writeu32(out, o + 88, rec.lastSeenTick)
+		buffer.writeu32(out, o + 92, 0)
 		i += 1
 	end
 	return out, count
@@ -530,17 +537,13 @@ function Codec.applyStatic(buf: buffer, worldGrid: WorldGridModule.WorldGrid): (
 end
 
 function Codec.applyFilter(filter: { Instance }, worldGrid: WorldGridModule.WorldGrid): ()
-	table.clear(worldGrid.dynamicParts)
-	table.clear(worldGrid.dynamicList)
-	table.clear(worldGrid.staticFilterInstances)
-	local i = 0
+	table.clear(worldGrid.dynamicInstances)
+	table.clear(worldGrid.dynamicSet)
+	local n = 0
 	for _, inst in filter do
-		if inst:IsA("BasePart") then
-			i += 1
-			local entry = { id = i, instance = inst :: BasePart }
-			worldGrid.dynamicParts[i] = entry
-			worldGrid.dynamicList[i] = entry
-		end
+		n += 1
+		worldGrid.dynamicInstances[n] = inst
+		worldGrid.dynamicSet[inst] = true
 	end
 end
 
@@ -550,6 +553,7 @@ function Codec.packResults(outputs: { StepperModule.SlotStepOutput }): buffer
 	for i = 1, #outputs do
 		local item = outputs[i]
 		local h = #item.hits
+		assert(h <= MAX_U16 and item.pierceUsed <= MAX_U16 and item.ricochetUsed <= MAX_U16, "ParallelCodec: result counter exceeds u16")
 		if h > 0 or item.rebased == true or item.expired then
 			recCount += 1
 			hitCount += h
@@ -559,6 +563,7 @@ function Codec.packResults(outputs: { StepperModule.SlotStepOutput }): buffer
 	local out = buffer.create(RESULT_HEADER + recCount * RESULT_STRIDE + hitCount * HIT_STRIDE)
 	buffer.writeu32(out, 0, recCount)
 	buffer.writeu32(out, 4, hitCount)
+	buffer.writeu32(out, 8, VERSION)
 	if recCount == 0 then
 		return out
 	end
@@ -578,6 +583,9 @@ function Codec.packResults(outputs: { StepperModule.SlotStepOutput }): buffer
 			if item.expired then
 				bits += 1
 			end
+			if item.terminated == true then
+				bits += 4
+			end
 			if item.rebased == true then
 				bits += 2
 				buffer.writef64(out, o + 16, item.baseX :: number)
@@ -588,14 +596,19 @@ function Codec.packResults(outputs: { StepperModule.SlotStepOutput }): buffer
 				buffer.writef64(out, o + 56, item.velZ :: number)
 				buffer.writef64(out, o + 64, item.tBase :: number)
 			end
+			if item.settled then
+				bits += 8
+			end
 			buffer.writeu8(out, o + 8, bits)
-			buffer.writeu8(out, o + 9, item.pierceUsed)
-			buffer.writeu8(out, o + 10, item.ricochetUsed)
-			buffer.writeu8(out, o + 11, if h > 255 then 255 else h)
+			buffer.writeu16(out, o + 10, math.max(0, item.pierceUsed))
+			buffer.writeu16(out, o + 12, math.max(0, item.ricochetUsed))
+			buffer.writeu16(out, o + 14, h)
 			for j = 1, h do
 				local hc = hits[j]
 				local ho = hitBase + hIdx * HIT_STRIDE
-				buffer.writeu32(out, ho, hitKindToId(hc.hitKind))
+				local kindId = hitKindToId(hc.hitKind)
+				assert(kindId ~= 0, "ParallelCodec: unknown hit kind")
+				buffer.writeu32(out, ho, kindId)
 				buffer.writeu32(out, ho + 4, hc.targetId)
 				buffer.writef64(out, ho + 8, hc.tHit)
 				buffer.writef64(out, ho + 16, hc.distanceSq)
@@ -616,8 +629,26 @@ end
 function Codec.unpackResults(
 	buf: buffer,
 	itemPool: { any }
-): { any }
+): { any }?
+	local function reject(reason: string): nil
+		warn(`ParallelCodec: rejected result buffer ({buffer.len(buf)} bytes): {reason}`)
+		return nil
+	end
+	if buffer.len(buf) < RESULT_HEADER or buffer.readu32(buf, 8) ~= VERSION then
+		return reject("bad version or length")
+	end
 	local recCount = buffer.readu32(buf, 0)
+	local hitCount = buffer.readu32(buf, 4)
+	if buffer.len(buf) ~= RESULT_HEADER + recCount * RESULT_STRIDE + hitCount * HIT_STRIDE then
+		return reject("bad length")
+	end
+	local total = 0
+	for i = 1, recCount do
+		total += buffer.readu16(buf, RESULT_HEADER + (i - 1) * RESULT_STRIDE + 14)
+	end
+	if total ~= hitCount then
+		return reject("hit count mismatch")
+	end
 	local results: { any } = {}
 	local hitBase = RESULT_HEADER + recCount * RESULT_STRIDE
 	local hIdx = 0
@@ -632,6 +663,7 @@ function Codec.unpackResults(
 				endY = 0,
 				endZ = 0,
 				expired = false,
+				settled = false,
 				hits = EMPTY_HITS,
 				pierceUsed = 0,
 				ricochetUsed = 0,
@@ -650,8 +682,10 @@ function Codec.unpackResults(
 		item.slot = buffer.readu32(buf, o)
 		item.gen = buffer.readu32(buf, o + 4)
 		item.expired = bit32.band(bits, 1) ~= 0
-		item.pierceUsed = buffer.readu8(buf, o + 9)
-		item.ricochetUsed = buffer.readu8(buf, o + 10)
+		item.settled = bit32.band(bits, 8) ~= 0
+		item.terminated = bit32.band(bits, 4) ~= 0
+		item.pierceUsed = buffer.readu16(buf, o + 10)
+		item.ricochetUsed = buffer.readu16(buf, o + 12)
 		if bit32.band(bits, 2) ~= 0 then
 			item.rebased = true
 			item.baseX = buffer.readf64(buf, o + 16)
@@ -661,6 +695,9 @@ function Codec.unpackResults(
 			item.velY = buffer.readf64(buf, o + 48)
 			item.velZ = buffer.readf64(buf, o + 56)
 			item.tBase = buffer.readf64(buf, o + 64)
+			item.endX = item.baseX
+			item.endY = item.baseY
+			item.endZ = item.baseZ
 		else
 			item.rebased = false
 			item.baseX = 0
@@ -670,9 +707,12 @@ function Codec.unpackResults(
 			item.velY = 0
 			item.velZ = 0
 			item.tBase = 0
+			item.endX = 0
+			item.endY = 0
+			item.endZ = 0
 		end
 
-		local h = buffer.readu8(buf, o + 11)
+		local h = buffer.readu16(buf, o + 14)
 		if h == 0 then
 			item.hits = EMPTY_HITS
 		else
@@ -680,10 +720,13 @@ function Codec.unpackResults(
 			for j = 1, h do
 				local ho = hitBase + hIdx * HIT_STRIDE
 				local kindName: Types.HitKind? = HIT_KIND_NAMES[buffer.readu32(buf, ho)]
+				if kindName == nil then
+					return reject("unknown hit kind")
+				end
 				hits[j] = {
 					tHit = buffer.readf64(buf, ho + 8),
 					distanceSq = buffer.readf64(buf, ho + 16),
-					hitKind = if kindName ~= nil then kindName else "Hitbox",
+					hitKind = kindName,
 					targetId = buffer.readu32(buf, ho + 4),
 					position = vector.create(buffer.readf64(buf, ho + 24), buffer.readf64(buf, ho + 32), buffer.readf64(buf, ho + 40)),
 					normal = vector.create(buffer.readf64(buf, ho + 48), buffer.readf64(buf, ho + 56), buffer.readf64(buf, ho + 64)),

@@ -149,6 +149,8 @@ function BallisticControllerModule.new(cfgInput: ControllerConfig?): BallisticCo
 	local pendingDispatchHandler: ActorDispatchHandler? = nil
 	local prevCenterById: { [number]: vector } = {}
 	local prevAxisEndById: { [number]: vector } = {}
+	local nextCenterById: { [number]: vector } = {}
+	local nextAxisEndById: { [number]: vector } = {}
 
 	local validateHitFn: HitValidator? = cfg.validateHit
 	local onValidatedHitFn: HitActionHandler? = cfg.onValidatedHit
@@ -386,6 +388,8 @@ function BallisticControllerModule.new(cfgInput: ControllerConfig?): BallisticCo
 		return marked
 	end
 
+	local rebuildQueued = false
+
 	local function updateStaticInstance(inst: Instance, occupied: boolean): ()
 		local eng = engineRef
 		if eng == nil or not inst:IsA("BasePart") then
@@ -398,7 +402,13 @@ function BallisticControllerModule.new(cfgInput: ControllerConfig?): BallisticCo
 			markPartBounds(eng, inst, cellSz)
 		else
 			untrackPart(inst)
-			rebuildStaticWorld(cellSz)
+			if not rebuildQueued then
+				rebuildQueued = true
+				task.defer(function()
+					rebuildQueued = false
+					rebuildStaticWorld(cellSz)
+				end)
+			end
 		end
 	end
 
@@ -428,10 +438,14 @@ function BallisticControllerModule.new(cfgInput: ControllerConfig?): BallisticCo
 				rec.axisEnd = (prevAxisEnd :: vector) + (center - (prevCenter :: vector))
 			end
 
-			prevCenterById[id] = center
-			prevAxisEndById[id] = rec.axisEnd
+			nextCenterById[id] = center
+			nextAxisEndById[id] = rec.axisEnd
 			eng.hitboxGrid.upsert(rec)
 		end
+		prevCenterById, nextCenterById = nextCenterById, prevCenterById
+		prevAxisEndById, nextAxisEndById = nextAxisEndById, prevAxisEndById
+		table.clear(nextCenterById)
+		table.clear(nextAxisEndById)
 		local history = eng.hitHistory
 		if serverMode and history ~= nil then
 			history.record(eng.scheduler.now, records)
@@ -441,6 +455,7 @@ function BallisticControllerModule.new(cfgInput: ControllerConfig?): BallisticCo
 
 	local function encodeSpawns(batchT0: number, entries: { Types.SpawnEntryWire }): buffer
 		return WireCodec.encodeSpawnBatch({
+			version = Types.WIRE_VERSION,
 			batchT0 = batchT0,
 			entries = entries,
 		})

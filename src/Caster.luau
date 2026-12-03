@@ -38,6 +38,19 @@ local RunService = game:GetService("RunService")
 local BallisticCast = require(script.Parent.BallisticCast)
 local Types = require(script.Parent.Types)
 
+type PerfStatsModule = {
+	attach: (caster: any, opts: { textSize: number?, textColor: Color3? }?) -> any,
+}
+
+local PerfStats: PerfStatsModule? = (function(): PerfStatsModule?
+	local parent = script.Parent
+	local mod = if parent ~= nil then parent:FindFirstChild("PerfStats") else nil
+	if mod ~= nil and mod:IsA("ModuleScript") then
+		return (require :: (Instance) -> any)(mod) :: PerfStatsModule
+	end
+	return nil
+end)()
+
 export type DebugVerbosity = "Off" | "Errors" | "Verbose"
 
 type DebugSink = {
@@ -48,7 +61,7 @@ local function resolveDebug(): DebugSink?
 	local parent = script.Parent
 	local mod = if parent ~= nil then parent:FindFirstChild("Debug") else nil
 	if mod ~= nil and mod:IsA("ModuleScript") then
-		return require(mod) :: DebugSink
+		return (require :: (Instance) -> any)(mod) :: DebugSink
 	end
 	return nil
 end
@@ -65,6 +78,7 @@ export type CasterConfig = {
 	enableRenderer: boolean?,
 	renderContainer: Instance?,
 	renderTemplate: BasePart?,
+	renderOptions: any?,
 	maxChordLength: number?,
 	sagittaEpsilon: number?,
 	maxSplits: number?,
@@ -72,10 +86,25 @@ export type CasterConfig = {
 	ricochetCap: number?,
 	reentryEpsilon: number?,
 	defaultProjRadius: number?,
+	defaultCastShape: Types.CastShape?,
+	defaultCastSize: Vector3?,
 	initialTime: number?,
+	maxResyncDesyncSec: number?,
+	resyncMinIntervalSec: number?,
+	rewindWindowSec: number?,
+	rewindSlack: number?,
+	maxClaimsPerSec: number?,
+	maxResyncDriftStuds: number?,
+	maxResyncVelDrift: number?,
+	maxResyncTotalDriftStuds: number?,
+	maxResyncTotalVelDrift: number?,
+	spall: BallisticCast.SpallConfig?,
 	debugVerbosity: DebugVerbosity?,
 	debugTrajectories: boolean?,
 	debugWireStats: boolean?,
+	perfStats: boolean?,
+	perfTextSize: number?,
+	perfTextColor: Color3?,
 }
 
 export type FireOverrides = {
@@ -85,6 +114,8 @@ export type FireOverrides = {
 	startTime: number?,
 	flags: number?,
 	localId: number?,
+	castShape: Types.CastShape?,
+	castSize: Vector3?,
 }
 
 export type Connection = {
@@ -101,7 +132,7 @@ type InternalSignal<T...> = Signal<T...> & {
 }
 
 export type Caster = {
-	engine: any,
+	engine: BallisticCast.BallisticCastEngine,
 	drag: number,
 	lifetime: number,
 	Hit: Signal<Caster, Types.ProjectileHandle, Types.HitCandidate>,
@@ -121,7 +152,7 @@ export type Caster = {
 }
 
 type CasterState = {
-	engine: any,
+	engine: BallisticCast.BallisticCastEngine?,
 	drag: number,
 	lifetime: number,
 	Hit: Signal<Caster, Types.ProjectileHandle, Types.HitCandidate>,
@@ -129,18 +160,7 @@ type CasterState = {
 	_hitSignal: InternalSignal<Caster, Types.ProjectileHandle, Types.HitCandidate>,
 	_expireSignal: InternalSignal<Caster, Types.ProjectileHandle>,
 	_heartbeat: RBXScriptConnection?,
-	Fire: (
-		self: CasterState,
-		origin: Vector3,
-		direction: Vector3,
-		speed: number,
-		overrides: FireOverrides?
-	) -> Types.ProjectileHandle?,
-	IsAlive: (self: CasterState, handle: Types.ProjectileHandle) -> boolean,
-	PositionAt: (self: CasterState, handle: Types.ProjectileHandle) -> Vector3?,
-	Despawn: (self: CasterState, handle: Types.ProjectileHandle) -> boolean,
-	SetDebug: (self: CasterState, level: DebugVerbosity, trajectories: boolean?, wireStats: boolean?) -> (),
-	Destroy: (self: CasterState) -> (),
+	_perf: any,
 }
 
 type ListenerEntry<T...> = {
@@ -250,8 +270,11 @@ function CasterImpl.Fire(
 	end
 	local o: FireOverrides = if overrides ~= nil then overrides else {}
 	local mag = direction.Magnitude
-	local unit = if mag > 0 then direction / mag else Vector3.zero
-	local vel = unit * speed
+	if not (mag > 0) then
+		return nil
+	end
+	local vel = direction / mag * speed
+	local size = o.castSize
 	local gravOverride = o.gravity
 	local lifeOverride: number = if o.lifetime ~= nil then o.lifetime else self.lifetime
 	local dragOverride: number = if o.drag ~= nil then o.drag else self.drag
@@ -267,6 +290,8 @@ function CasterImpl.Fire(
 		startTime = o.startTime,
 		flags = o.flags,
 		localId = o.localId,
+		castShape = o.castShape,
+		castSize = if size ~= nil then vector.create(size.X, size.Y, size.Z) else nil,
 	})
 end
 
@@ -311,7 +336,16 @@ function CasterImpl.Destroy(self: CasterState): ()
 	if self._expireSignal ~= nil then
 		self._expireSignal._clear()
 	end
-	local renderer = if self.engine ~= nil then self.engine.renderer else nil
+	if self._perf ~= nil then
+		self._perf.detach()
+		self._perf = nil
+	end
+	local engine = self.engine
+	local pool = if engine ~= nil then engine.scheduler.pool else nil
+	if pool ~= nil then
+		pool.destroy()
+	end
+	local renderer = if engine ~= nil then engine.renderer else nil
 	if renderer ~= nil then
 		renderer.clearAll()
 	end
@@ -338,6 +372,7 @@ function Caster.new(config: CasterConfig?): Caster
 	local hitSignal = createSignal() :: InternalSignal<Caster, Types.ProjectileHandle, Types.HitCandidate>
 	local expireSignal = createSignal() :: InternalSignal<Caster, Types.ProjectileHandle>
 
+	local defaultSize = cfg.defaultCastSize
 	local engineCfg: BallisticCast.BallisticCastConfig = {
 		capacity = cfg.capacity,
 		hitboxCellSize = cfg.hitboxCellSize,
@@ -346,6 +381,7 @@ function Caster.new(config: CasterConfig?): Caster
 		enableRenderer = cfg.enableRenderer,
 		renderContainer = cfg.renderContainer,
 		renderTemplate = cfg.renderTemplate,
+		renderOptions = cfg.renderOptions,
 		maxChordLength = cfg.maxChordLength,
 		sagittaEpsilon = cfg.sagittaEpsilon,
 		maxSplits = cfg.maxSplits,
@@ -353,7 +389,19 @@ function Caster.new(config: CasterConfig?): Caster
 		ricochetCap = cfg.ricochetCap,
 		reentryEpsilon = cfg.reentryEpsilon,
 		defaultProjRadius = cfg.defaultProjRadius,
+		defaultCastShape = cfg.defaultCastShape,
+		defaultCastSize = if defaultSize ~= nil then vector.create(defaultSize.X, defaultSize.Y, defaultSize.Z) else nil,
 		initialTime = cfg.initialTime,
+		maxResyncDesyncSec = cfg.maxResyncDesyncSec,
+		resyncMinIntervalSec = cfg.resyncMinIntervalSec,
+		rewindWindowSec = cfg.rewindWindowSec,
+		rewindSlack = cfg.rewindSlack,
+		maxClaimsPerSec = cfg.maxClaimsPerSec,
+		maxResyncDriftStuds = cfg.maxResyncDriftStuds,
+		maxResyncVelDrift = cfg.maxResyncVelDrift,
+		maxResyncTotalDriftStuds = cfg.maxResyncTotalDriftStuds,
+		maxResyncTotalVelDrift = cfg.maxResyncTotalVelDrift,
+		spall = cfg.spall,
 	}
 
 	local engineInstance: any = BallisticCast.new(engineCfg)
@@ -361,6 +409,7 @@ function Caster.new(config: CasterConfig?): Caster
 	local lifeVal = if cfg.lifetime ~= nil then cfg.lifetime else 5
 	local hasRenderer = cfg.enableRenderer == true and engineInstance.renderer ~= nil
 
+	-- Methods resolve via CasterMetatable.__index to avoid per-instance closure/field bloat.
 	local state: CasterState = {
 		engine = engineInstance,
 		drag = dragVal,
@@ -370,35 +419,41 @@ function Caster.new(config: CasterConfig?): Caster
 		_hitSignal = hitSignal,
 		_expireSignal = expireSignal,
 		_heartbeat = nil,
-		Fire = CasterImpl.Fire,
-		IsAlive = CasterImpl.IsAlive,
-		PositionAt = CasterImpl.PositionAt,
-		Despawn = CasterImpl.Despawn,
-		SetDebug = CasterImpl.SetDebug,
-		Destroy = CasterImpl.Destroy,
+		_perf = nil,
 	}
 
-	local obj: CasterState = (setmetatable(state, CasterMetatable) :: any) :: CasterState
+	local objAsCaster: Caster = (setmetatable(state, CasterMetatable) :: any) :: Caster
 
 	local function onHit(handle: Types.ProjectileHandle, hit: Types.HitCandidate)
-		hitSignal._fire(obj :: Caster, handle, hit)
+		hitSignal._fire(objAsCaster, handle, hit)
 	end
 	local function onExpire(handle: Types.ProjectileHandle)
-		expireSignal._fire(obj :: Caster, handle)
+		expireSignal._fire(objAsCaster, handle)
 	end
 
-	obj._heartbeat = RunService.Heartbeat:Connect(function(dt: number)
-		local eng = obj.engine
+	state._heartbeat = RunService.Heartbeat:Connect(function(dt: number)
+		local eng = state.engine
 		if eng == nil then
 			return
 		end
-		eng.step(dt, onHit, onExpire)
+		local remaining = math.min(dt, 1)
+		while remaining > 0 and state.engine ~= nil do
+			eng.step(math.min(remaining, 0.1), onHit, onExpire)
+			remaining -= 0.1
+		end
 		if hasRenderer then
 			eng.render()
 		end
 	end)
 
-	return obj :: Caster
+	if cfg.perfStats == true and PerfStats ~= nil then
+		state._perf = PerfStats.attach(objAsCaster, {
+			textSize = cfg.perfTextSize,
+			textColor = cfg.perfTextColor,
+		})
+	end
+
+	return objAsCaster
 end
 
 return Caster

@@ -35,13 +35,17 @@ local Types = require(script.Parent.Parent.Types)
 
 type DebugSink = {
 	countWire: (bytes: number, spawns: number, hits: number, resyncs: number) -> (),
+	countConfirm: ((bytes: number) -> ())?,
 }
 
 local function resolveDebug(): DebugSink?
 	local root = script.Parent and script.Parent.Parent
 	local mod = if root ~= nil then root:FindFirstChild("Debug") else nil
 	if mod ~= nil and mod:IsA("ModuleScript") then
-		return require(mod) :: DebugSink
+		local ok, res = pcall(require, mod)
+		if ok then
+			return res :: DebugSink
+		end
 	end
 	return nil
 end
@@ -68,19 +72,20 @@ local WireCodec = {}
 local NORMAL_SCALE = 32767
 local INV_NORMAL_SCALE = 1 / 32767
 local NO_LOCAL_ID_SENTINEL = 0xFFFFFFFF
-local MAX_LOCAL_ID = 0xFFFFFFFE
+
+local function clampInt(v: number, lo: number, hi: number): number
+	if v ~= v then
+		return 0
+	end
+	return math.clamp(math.round(v), lo, hi)
+end
 
 local function encodeLocalIdU32(localId: number?): number
 	if localId == nil then
 		return NO_LOCAL_ID_SENTINEL
 	end
-	local floored = math.floor(localId)
-	if floored < 0 then
-		return 0
-	elseif floored > MAX_LOCAL_ID then
-		return MAX_LOCAL_ID
-	end
-	return floored
+	assert(localId >= 0 and localId <= Types.MAX_LOCAL_ID and localId % 1 == 0, "invalid localId")
+	return localId
 end
 
 local function decodeLocalIdU32(raw: number): number?
@@ -95,28 +100,56 @@ local function hitKindToU8(kind: Types.HitKind): number
 		return Types.HitKindId.HITBOX
 	elseif kind == "StaticWorld" then
 		return Types.HitKindId.STATIC_WORLD
-	else
+	elseif kind == "DynamicWorld" then
 		return Types.HitKindId.DYNAMIC_WORLD
 	end
+	return Types.HitKindId.NONE
 end
 
-local function u8ToHitKind(id: number): Types.HitKind
-	local result: string
-	if id == Types.HitKindId.HITBOX then
-		result = "Hitbox"
-	elseif id == Types.HitKindId.STATIC_WORLD then
-		result = "StaticWorld"
-	else
-		result = "DynamicWorld"
+local INVALID_KIND: Types.HitKind = ("Invalid" :: any) :: Types.HitKind
+
+local SPAWN_HEADER_SIZE = 12
+local HIT_PACKET_SIZE = 41
+local RESYNC_PACKET_SIZE = 44
+local SPAWN_ENTRY_SIZE = 71
+local AT = table.freeze({
+	id = 0, localId = 4, gen = 8, offsetMs = 12, lifeMs = 14, flags = 16,
+	posX = 18, posY = 22, posZ = 26, velX = 30, velY = 34, velZ = 38,
+	drag = 42, gravX = 46, gravY = 50, gravZ = 54,
+	castShape = 58, sizeX = 59, sizeY = 63, sizeZ = 67,
+})
+local function frameError(b: buffer, size: number, magic: number): string?
+	if buffer.len(b) < 2 then
+		return "bad length"
 	end
-	return (result :: any) :: Types.HitKind
+	if buffer.readu8(b, 0) ~= magic then
+		return "bad magic or frame type"
+	end
+	if buffer.readu8(b, 1) ~= Types.WIRE_VERSION then
+		return `version {buffer.readu8(b, 1)}, expected {Types.WIRE_VERSION}`
+	end
+	if buffer.len(b) ~= size then
+		return "bad length"
+	end
+	return nil
+end
+
+local function u8ToHitKind(id: number): Types.HitKind?
+	if id == Types.HitKindId.HITBOX then
+		return "Hitbox"
+	elseif id == Types.HitKindId.STATIC_WORLD then
+		return "StaticWorld"
+	elseif id == Types.HitKindId.DYNAMIC_WORLD then
+		return "DynamicWorld"
+	end
+	return nil
 end
 
 function WireCodec.clampU16Ms(seconds: number): number
-	if seconds <= 0 then
+	if not (seconds > 0) then
 		return 0
 	end
-	local ms = math.floor(seconds * 1000 + 0.5)
+	local ms = math.round(seconds * 1000)
 	if ms > 65535 then
 		return 65535
 	end
@@ -124,7 +157,10 @@ function WireCodec.clampU16Ms(seconds: number): number
 end
 
 function WireCodec.clampI16Ms(seconds: number): number
-	return math.clamp(math.floor(seconds * 1000 + 0.5), -32768, 32767)
+	if seconds ~= seconds then
+		return 0
+	end
+	return math.clamp(math.round(seconds * 1000), -32768, 32767)
 end
 
 function WireCodec.quantizeNormalI16(normal: vector): (number, number, number)
@@ -132,14 +168,17 @@ function WireCodec.quantizeNormalI16(normal: vector): (number, number, number)
 	local nyIn = normal.y
 	local nzIn = normal.z
 	local lenSq = nxIn * nxIn + nyIn * nyIn + nzIn * nzIn
-	local invLen = if lenSq > 1e-12 then 1 / math.sqrt(lenSq) else 0
+	if not (lenSq > 1e-12 and lenSq < math.huge) then
+		return 0, NORMAL_SCALE, 0
+	end
+	local invLen = 1 / math.sqrt(lenSq)
 	local nx = nxIn * invLen
 	local ny = nyIn * invLen
 	local nz = nzIn * invLen
 	return
-		math.floor(nx * NORMAL_SCALE + 0.5),
-		math.floor(ny * NORMAL_SCALE + 0.5),
-		math.floor(nz * NORMAL_SCALE + 0.5)
+		math.round(nx * NORMAL_SCALE),
+		math.round(ny * NORMAL_SCALE),
+		math.round(nz * NORMAL_SCALE)
 end
 
 function WireCodec.dequantizeNormalF64(nxQ: number, nyQ: number, nzQ: number): vector
@@ -154,37 +193,57 @@ function WireCodec.dequantizeNormalF64(nxQ: number, nyQ: number, nzQ: number): v
 	return vector.create(0, 1, 0)
 end
 
+local function isValidCastSize(v: vector): boolean
+	local max = Types.MAX_CAST_SIZE
+	return v.x > 0 and v.y > 0 and v.z > 0 and v.x <= max and v.y <= max and v.z <= max
+end
+
 function WireCodec.encodeSpawnBatch(batch: Types.SpawnBatchWire): buffer
 	local entries = batch.entries
-	local count = #entries
-	local entrySize = 56
-	local totalSize = 10 + count * entrySize
+	local count = math.min(#entries, 65535)
+	if #entries > count then
+		warn(`BallisticCast: spawn batch encode truncated, {#entries - count} entries dropped`)
+	end
+	local totalSize = SPAWN_HEADER_SIZE + count * SPAWN_ENTRY_SIZE
 	local out = buffer.create(totalSize)
 
-	buffer.writef64(out, 0, batch.batchT0)
-	buffer.writeu16(out, 8, count)
+	buffer.writeu8(out, 0, Types.WireMagic.SPAWN)
+	buffer.writeu8(out, 1, Types.WIRE_VERSION)
+	buffer.writef64(out, 2, batch.batchT0)
+	buffer.writeu16(out, 10, clampInt(count, 0, 65535))
 
-	local offset = 10
+	local offset = SPAWN_HEADER_SIZE
 	for i = 1, count do
 		local e = entries[i]
 		local localIdVal = encodeLocalIdU32(e.localId)
-		buffer.writeu32(out, offset, e.id)
-		buffer.writeu32(out, offset + 4, localIdVal)
-		buffer.writeu16(out, offset + 8, e.gen)
-		buffer.writei16(out, offset + 10, e.offsetMs)
-		buffer.writeu16(out, offset + 12, e.lifeMs)
-		buffer.writeu16(out, offset + 14, e.flags)
-		buffer.writei32(out, offset + 16, e.pos0QX)
-		buffer.writei32(out, offset + 20, e.pos0QY)
-		buffer.writei32(out, offset + 24, e.pos0QZ)
-		buffer.writei32(out, offset + 28, e.vel0QX)
-		buffer.writei32(out, offset + 32, e.vel0QY)
-		buffer.writei32(out, offset + 36, e.vel0QZ)
-		buffer.writef32(out, offset + 40, e.drag)
-		buffer.writef32(out, offset + 44, e.gravX)
-		buffer.writef32(out, offset + 48, e.gravY)
-		buffer.writef32(out, offset + 52, e.gravZ)
-		offset += entrySize
+		buffer.writeu32(out, offset + AT.id, clampInt(e.id, 0, 4294967295))
+		buffer.writeu32(out, offset + AT.localId, clampInt(localIdVal, 0, 4294967295))
+		buffer.writeu32(out, offset + AT.gen, clampInt(e.gen, 0, 4294967295))
+		buffer.writei16(out, offset + AT.offsetMs, clampInt(e.offsetMs, -32768, 32767))
+		buffer.writeu16(out, offset + AT.lifeMs, clampInt(e.lifeMs, 0, 65535))
+		buffer.writeu16(out, offset + AT.flags, clampInt(e.flags, 0, 65535))
+		buffer.writei32(out, offset + AT.posX, clampInt(e.pos0QX, -2147483648, 2147483647))
+		buffer.writei32(out, offset + AT.posY, clampInt(e.pos0QY, -2147483648, 2147483647))
+		buffer.writei32(out, offset + AT.posZ, clampInt(e.pos0QZ, -2147483648, 2147483647))
+		buffer.writei32(out, offset + AT.velX, clampInt(e.vel0QX, -2147483648, 2147483647))
+		buffer.writei32(out, offset + AT.velY, clampInt(e.vel0QY, -2147483648, 2147483647))
+		buffer.writei32(out, offset + AT.velZ, clampInt(e.vel0QZ, -2147483648, 2147483647))
+		buffer.writef32(out, offset + AT.drag, e.drag)
+		buffer.writef32(out, offset + AT.gravX, e.gravX)
+		buffer.writef32(out, offset + AT.gravY, e.gravY)
+		buffer.writef32(out, offset + AT.gravZ, e.gravZ)
+		local shapeId: number? = Types.CastShapeId[e.castShape]
+		assert(shapeId ~= nil, "invalid castShape")
+		buffer.writeu8(out, offset + AT.castShape, shapeId)
+		local size = vector.zero
+		if e.castShape ~= "Raycast" then
+			size = e.castSize or vector.zero
+			assert(isValidCastSize(size), "invalid castSize")
+		end
+		buffer.writef32(out, offset + AT.sizeX, size.x)
+		buffer.writef32(out, offset + AT.sizeY, size.y)
+		buffer.writef32(out, offset + AT.sizeZ, size.z)
+		offset += SPAWN_ENTRY_SIZE
 	end
 
 	if DebugModule ~= nil then
@@ -194,36 +253,58 @@ function WireCodec.encodeSpawnBatch(batch: Types.SpawnBatchWire): buffer
 	return out
 end
 
-function WireCodec.decodeSpawnBatch(b: buffer): Types.SpawnBatchWire
-	if buffer.len(b) < 10 then
-		return { batchT0 = 0, entries = {} }
+local function corruptBatch(b: buffer, reason: string): Types.SpawnBatchWire
+	warn(`BallisticCast: rejected spawn batch frame ({buffer.len(b)} bytes): {reason}`)
+	if DebugModule ~= nil then
+		DebugModule.countWire(buffer.len(b), 0, 0, 0)
 	end
-	local batchT0 = buffer.readf64(b, 0)
-	local count = buffer.readu16(b, 8)
-	if buffer.len(b) < 10 + 56 * count then
-		return { batchT0 = 0, entries = {} }
+	return { version = 0, decodeError = reason, batchT0 = 0 / 0, entries = {} }
+end
+
+function WireCodec.decodeSpawnBatch(b: buffer): Types.SpawnBatchWire
+	if buffer.len(b) < SPAWN_HEADER_SIZE then
+		return corruptBatch(b, "bad length")
+	end
+	if buffer.readu8(b, 0) ~= Types.WireMagic.SPAWN then
+		return corruptBatch(b, "bad magic or frame type")
+	end
+	if buffer.readu8(b, 1) ~= Types.WIRE_VERSION then
+		return corruptBatch(b, `version {buffer.readu8(b, 1)}, expected {Types.WIRE_VERSION}`)
+	end
+	local batchT0 = buffer.readf64(b, 2)
+	local count = buffer.readu16(b, 10)
+	if buffer.len(b) ~= SPAWN_HEADER_SIZE + SPAWN_ENTRY_SIZE * count then
+		return corruptBatch(b, "bad length")
 	end
 	local entries: { Types.SpawnEntryWire } = table.create(count, nil :: any)
-	local entrySize = 56
-	local offset = 10
+	local offset = SPAWN_HEADER_SIZE
 
 	for i = 1, count do
-		local idVal = buffer.readu32(b, offset)
-		local rawLocal = buffer.readu32(b, offset + 4)
-		local genVal = buffer.readu16(b, offset + 8)
-		local offsetMsVal = buffer.readi16(b, offset + 10)
-		local lifeMsVal = buffer.readu16(b, offset + 12)
-		local flagsVal = buffer.readu16(b, offset + 14)
-		local pqx = buffer.readi32(b, offset + 16)
-		local pqy = buffer.readi32(b, offset + 20)
-		local pqz = buffer.readi32(b, offset + 24)
-		local vqx = buffer.readi32(b, offset + 28)
-		local vqy = buffer.readi32(b, offset + 32)
-		local vqz = buffer.readi32(b, offset + 36)
-		local dragVal = buffer.readf32(b, offset + 40)
-		local gravXVal = buffer.readf32(b, offset + 44)
-		local gravYVal = buffer.readf32(b, offset + 48)
-		local gravZVal = buffer.readf32(b, offset + 52)
+		local idVal = buffer.readu32(b, offset + AT.id)
+		local rawLocal = buffer.readu32(b, offset + AT.localId)
+		local genVal = buffer.readu32(b, offset + AT.gen)
+		local offsetMsVal = buffer.readi16(b, offset + AT.offsetMs)
+		local lifeMsVal = buffer.readu16(b, offset + AT.lifeMs)
+		local flagsVal = buffer.readu16(b, offset + AT.flags)
+		local pqx = buffer.readi32(b, offset + AT.posX)
+		local pqy = buffer.readi32(b, offset + AT.posY)
+		local pqz = buffer.readi32(b, offset + AT.posZ)
+		local vqx = buffer.readi32(b, offset + AT.velX)
+		local vqy = buffer.readi32(b, offset + AT.velY)
+		local vqz = buffer.readi32(b, offset + AT.velZ)
+		local dragVal = buffer.readf32(b, offset + AT.drag)
+		local gravXVal = buffer.readf32(b, offset + AT.gravX)
+		local gravYVal = buffer.readf32(b, offset + AT.gravY)
+		local gravZVal = buffer.readf32(b, offset + AT.gravZ)
+		local shapeVal: Types.CastShape? = Types.CastShapeName[buffer.readu8(b, offset + AT.castShape)] :: Types.CastShape?
+		local sizeVal = vector.create(buffer.readf32(b, offset + AT.sizeX), buffer.readf32(b, offset + AT.sizeY), buffer.readf32(b, offset + AT.sizeZ))
+
+		if shapeVal == nil then
+			return corruptBatch(b, "bad cast shape")
+		end
+		if shapeVal ~= "Raycast" and not isValidCastSize(sizeVal) then
+			return corruptBatch(b, "bad cast size")
+		end
 
 		entries[i] = {
 			id = idVal,
@@ -242,8 +323,10 @@ function WireCodec.decodeSpawnBatch(b: buffer): Types.SpawnBatchWire
 			gravY = gravYVal,
 			gravZ = gravZVal,
 			flags = flagsVal,
+			castShape = shapeVal :: Types.CastShape,
+			castSize = if sizeVal ~= vector.zero then sizeVal else nil,
 		}
-		offset += entrySize
+		offset += SPAWN_ENTRY_SIZE
 	end
 
 	if DebugModule ~= nil then
@@ -251,12 +334,14 @@ function WireCodec.decodeSpawnBatch(b: buffer): Types.SpawnBatchWire
 	end
 
 	return {
+		version = Types.WIRE_VERSION,
 		batchT0 = batchT0,
 		entries = entries,
 	}
 end
 
 local function encodeHitPacket(
+	magic: number,
 	idVal: number,
 	genVal: number,
 	hitKind: Types.HitKind,
@@ -269,22 +354,26 @@ local function encodeHitPacket(
 	nqy: number,
 	nqz: number
 ): buffer
-	local out = buffer.create(37)
-	buffer.writeu32(out, 0, idVal)
-	buffer.writeu16(out, 4, genVal)
-	buffer.writeu8(out, 6, hitKindToU8(hitKind))
-	buffer.writeu32(out, 7, targetId)
-	buffer.writef64(out, 11, timeStamp)
-	buffer.writei32(out, 19, pqx)
-	buffer.writei32(out, 23, pqy)
-	buffer.writei32(out, 27, pqz)
-	buffer.writei16(out, 31, nqx)
-	buffer.writei16(out, 33, nqy)
-	buffer.writei16(out, 35, nqz)
+	assert(timeStamp == timeStamp and math.abs(timeStamp) < math.huge, "non-finite hit timestamp")
+	local out = buffer.create(HIT_PACKET_SIZE)
+	buffer.writeu8(out, 0, magic)
+	buffer.writeu8(out, 1, Types.WIRE_VERSION)
+	buffer.writeu32(out, 2, clampInt(idVal, 0, 4294967295))
+	buffer.writeu32(out, 6, clampInt(genVal, 0, 4294967295))
+	buffer.writeu8(out, 10, hitKindToU8(hitKind))
+	buffer.writeu32(out, 11, clampInt(targetId, 0, 4294967295))
+	buffer.writef64(out, 15, timeStamp)
+	buffer.writei32(out, 23, clampInt(pqx, -2147483648, 2147483647))
+	buffer.writei32(out, 27, clampInt(pqy, -2147483648, 2147483647))
+	buffer.writei32(out, 31, clampInt(pqz, -2147483648, 2147483647))
+	buffer.writei16(out, 35, clampInt(nqx, -32768, 32767))
+	buffer.writei16(out, 37, clampInt(nqy, -32768, 32767))
+	buffer.writei16(out, 39, clampInt(nqz, -32768, 32767))
 	return out
 end
 
-local function decodeHitPacket(b: buffer): (
+local function decodeHitPacket(b: buffer, magic: number): (
+	number,
 	number,
 	number,
 	Types.HitKind,
@@ -295,24 +384,37 @@ local function decodeHitPacket(b: buffer): (
 	number,
 	number,
 	number,
-	number
+	number,
+	string?
 	)
-	local idVal = buffer.readu32(b, 0)
-	local genVal = buffer.readu16(b, 4)
-	local kindVal: Types.HitKind = u8ToHitKind(buffer.readu8(b, 6))
-	local targetId = buffer.readu32(b, 7)
-	local timeStamp = buffer.readf64(b, 11)
-	local pqx = buffer.readi32(b, 19)
-	local pqy = buffer.readi32(b, 23)
-	local pqz = buffer.readi32(b, 27)
-	local nqx = buffer.readi16(b, 31)
-	local nqy = buffer.readi16(b, 33)
-	local nqz = buffer.readi16(b, 35)
-	return idVal, genVal, kindVal, targetId, timeStamp, pqx, pqy, pqz, nqx, nqy, nqz
+	local err = frameError(b, HIT_PACKET_SIZE, magic)
+	if err == nil and u8ToHitKind(buffer.readu8(b, 10)) == nil then
+		err = "bad hit kind"
+	end
+	if err == nil and not (math.abs(buffer.readf64(b, 15)) < math.huge) then
+		err = "non-finite timestamp"
+	end
+	if err ~= nil then
+		warn(`BallisticCast: rejected hit frame ({buffer.len(b)} bytes): {err}`)
+		return 0, NO_LOCAL_ID_SENTINEL, 0, INVALID_KIND, 0, 0, 0, 0, 0, 0, 0, 0, err
+	end
+	local idVal = buffer.readu32(b, 2)
+	local genVal = buffer.readu32(b, 6)
+	local kindVal: Types.HitKind = (u8ToHitKind(buffer.readu8(b, 10)) :: any) :: Types.HitKind
+	local targetId = buffer.readu32(b, 11)
+	local timeStamp = buffer.readf64(b, 15)
+	local pqx = buffer.readi32(b, 23)
+	local pqy = buffer.readi32(b, 27)
+	local pqz = buffer.readi32(b, 31)
+	local nqx = buffer.readi16(b, 35)
+	local nqy = buffer.readi16(b, 37)
+	local nqz = buffer.readi16(b, 39)
+	return Types.WIRE_VERSION, idVal, genVal, kindVal, targetId, timeStamp, pqx, pqy, pqz, nqx, nqy, nqz, nil
 end
 
 function WireCodec.encodeHitClaim(claim: Types.HitClaimWire): buffer
 	local out = encodeHitPacket(
+		Types.WireMagic.HIT_CLAIM,
 		claim.id,
 		claim.gen,
 		claim.hitKind,
@@ -332,11 +434,13 @@ function WireCodec.encodeHitClaim(claim: Types.HitClaimWire): buffer
 end
 
 function WireCodec.decodeHitClaim(b: buffer): Types.HitClaimWire
-	local idVal, genVal, kindVal, targetId, timeStamp, pqx, pqy, pqz, nqx, nqy, nqz = decodeHitPacket(b)
-	if DebugModule ~= nil then
+	local version, idVal, genVal, kindVal, targetId, timeStamp, pqx, pqy, pqz, nqx, nqy, nqz, err = decodeHitPacket(b, Types.WireMagic.HIT_CLAIM)
+	if DebugModule ~= nil and err == nil then
 		DebugModule.countWire(buffer.len(b), 0, 1, 0)
 	end
 	return {
+		version = version,
+		decodeError = err,
 		id = idVal,
 		gen = genVal,
 		hitKind = (kindVal :: any) :: Types.HitKind,
@@ -353,6 +457,7 @@ end
 
 function WireCodec.encodeHitConfirm(confirm: Types.HitConfirmWire): buffer
 	local out = encodeHitPacket(
+		Types.WireMagic.HIT_CONFIRM,
 		confirm.id,
 		confirm.gen,
 		confirm.hitKind,
@@ -366,17 +471,27 @@ function WireCodec.encodeHitConfirm(confirm: Types.HitConfirmWire): buffer
 		confirm.normalQZ
 	)
 	if DebugModule ~= nil then
-		DebugModule.countWire(buffer.len(out), 0, 1, 0)
+		if DebugModule.countConfirm ~= nil then
+			DebugModule.countConfirm(buffer.len(out))
+		else
+			DebugModule.countWire(buffer.len(out), 0, 1, 0)
+		end
 	end
 	return out
 end
 
 function WireCodec.decodeHitConfirm(b: buffer): Types.HitConfirmWire
-	local idVal, genVal, kindVal, targetId, timeStamp, pqx, pqy, pqz, nqx, nqy, nqz = decodeHitPacket(b)
-	if DebugModule ~= nil then
-		DebugModule.countWire(buffer.len(b), 0, 1, 0)
+	local version, idVal, genVal, kindVal, targetId, timeStamp, pqx, pqy, pqz, nqx, nqy, nqz, err = decodeHitPacket(b, Types.WireMagic.HIT_CONFIRM)
+	if DebugModule ~= nil and err == nil then
+		if DebugModule.countConfirm ~= nil then
+			DebugModule.countConfirm(buffer.len(b))
+		else
+			DebugModule.countWire(buffer.len(b), 0, 1, 0)
+		end
 	end
 	return {
+		version = version,
+		decodeError = err,
 		id = idVal,
 		gen = genVal,
 		hitKind = (kindVal :: any) :: Types.HitKind,
@@ -392,39 +507,59 @@ function WireCodec.decodeHitConfirm(b: buffer): Types.HitConfirmWire
 end
 
 function WireCodec.encodeResync(resync: Types.ResyncWire): buffer
-	local out = buffer.create(42)
-	buffer.writeu32(out, 0, resync.id)
-	buffer.writeu16(out, 4, resync.gen)
-	buffer.writeu16(out, 6, resync.flags)
-	buffer.writef64(out, 8, resync.tSync)
-	buffer.writei32(out, 16, resync.posQX)
-	buffer.writei32(out, 20, resync.posQY)
-	buffer.writei32(out, 24, resync.posQZ)
-	buffer.writei32(out, 28, resync.velQX)
-	buffer.writei32(out, 32, resync.velQY)
-	buffer.writei32(out, 36, resync.velQZ)
-	buffer.writeu16(out, 40, 0)
+	local out = buffer.create(RESYNC_PACKET_SIZE)
+	buffer.writeu8(out, 0, Types.WireMagic.RESYNC)
+	buffer.writeu8(out, 1, Types.WIRE_VERSION)
+	buffer.writeu32(out, 2, clampInt(resync.id, 0, 4294967295))
+	buffer.writeu32(out, 6, clampInt(resync.gen, 0, 4294967295))
+	buffer.writeu16(out, 10, clampInt(resync.flags, 0, 65535))
+	buffer.writef64(out, 12, resync.tSync)
+	buffer.writei32(out, 20, clampInt(resync.posQX, -2147483648, 2147483647))
+	buffer.writei32(out, 24, clampInt(resync.posQY, -2147483648, 2147483647))
+	buffer.writei32(out, 28, clampInt(resync.posQZ, -2147483648, 2147483647))
+	buffer.writei32(out, 32, clampInt(resync.velQX, -2147483648, 2147483647))
+	buffer.writei32(out, 36, clampInt(resync.velQY, -2147483648, 2147483647))
+	buffer.writei32(out, 40, clampInt(resync.velQZ, -2147483648, 2147483647))
 	if DebugModule ~= nil then
-		DebugModule.countWire(42, 0, 0, 1)
+		DebugModule.countWire(buffer.len(out), 0, 0, 1)
 	end
 	return out
 end
 
 function WireCodec.decodeResync(b: buffer): Types.ResyncWire
+	local err = frameError(b, RESYNC_PACKET_SIZE, Types.WireMagic.RESYNC)
+	if err ~= nil then
+		warn(`BallisticCast: rejected resync frame ({buffer.len(b)} bytes): {err}`)
+		return {
+			version = 0,
+			decodeError = err,
+			id = NO_LOCAL_ID_SENTINEL,
+			gen = 0,
+			flags = 0,
+			tSync = 0,
+			posQX = 0,
+			posQY = 0,
+			posQZ = 0,
+			velQX = 0,
+			velQY = 0,
+			velQZ = 0,
+		}
+	end
 	if DebugModule ~= nil then
 		DebugModule.countWire(buffer.len(b), 0, 0, 1)
 	end
 	return {
-		id = buffer.readu32(b, 0),
-		gen = buffer.readu16(b, 4),
-		flags = buffer.readu16(b, 6),
-		tSync = buffer.readf64(b, 8),
-		posQX = buffer.readi32(b, 16),
-		posQY = buffer.readi32(b, 20),
-		posQZ = buffer.readi32(b, 24),
-		velQX = buffer.readi32(b, 28),
-		velQY = buffer.readi32(b, 32),
-		velQZ = buffer.readi32(b, 36),
+		version = Types.WIRE_VERSION,
+		id = buffer.readu32(b, 2),
+		gen = buffer.readu32(b, 6),
+		flags = buffer.readu16(b, 10),
+		tSync = buffer.readf64(b, 12),
+		posQX = buffer.readi32(b, 20),
+		posQY = buffer.readi32(b, 24),
+		posQZ = buffer.readi32(b, 28),
+		velQX = buffer.readi32(b, 32),
+		velQY = buffer.readi32(b, 36),
+		velQZ = buffer.readi32(b, 40),
 	}
 end
 

@@ -49,6 +49,8 @@ export type HitboxRecord = {
 	lastSeenTick: number,
 }
 
+export type CastShape = "Raycast" | "Spherecast" | "Blockcast"
+
 export type SpawnEntryWire = {
 	id: number,
 	localId: number?,
@@ -66,14 +68,20 @@ export type SpawnEntryWire = {
 	gravY: number,
 	gravZ: number,
 	flags: number,
+	castShape: CastShape,
+	castSize: vector?,
 }
 
 export type SpawnBatchWire = {
+	version: number,
+	decodeError: string?,
 	batchT0: number,
 	entries: { SpawnEntryWire },
 }
 
 export type HitClaimWire = {
+	version: number,
+	decodeError: string?,
 	id: number,
 	gen: number,
 	hitKind: HitKind,
@@ -88,6 +96,8 @@ export type HitClaimWire = {
 }
 
 export type HitConfirmWire = {
+	version: number,
+	decodeError: string?,
 	id: number,
 	gen: number,
 	hitKind: HitKind,
@@ -102,6 +112,8 @@ export type HitConfirmWire = {
 }
 
 export type ResyncWire = {
+	version: number,
+	decodeError: string?,
 	id: number,
 	gen: number,
 	tSync: number,
@@ -125,6 +137,22 @@ export type HitCandidate = {
 
 local Types = {}
 
+Types.WireMagic = table.freeze({
+	SPAWN = 0xBC,
+	HIT_CLAIM = 0xBD,
+	HIT_CONFIRM = 0xBE,
+	RESYNC = 0xBF,
+})
+Types.WIRE_VERSION = 4
+Types.MAX_LOCAL_ID = 0xFFFFFFFE
+Types.CastShapeId = table.freeze({
+	Raycast = 1,
+	Spherecast = 2,
+	Blockcast = 3,
+})
+Types.CastShapeName = table.freeze({ "Raycast" :: CastShape, "Spherecast" :: CastShape, "Blockcast" :: CastShape })
+Types.MAX_CAST_SIZE = 512
+
 Types.FlagBits = table.freeze({
 	PIERCING = 1,
 	RICOCHET = 2,
@@ -132,6 +160,7 @@ Types.FlagBits = table.freeze({
 	VISIBLE = 8,
 	DYNAMIC_WORLD = 16,
 	CLIENT_PREDICTED = 32,
+	SPALL = 64,
 })
 
 Types.HitKindId = table.freeze({

@@ -20,14 +20,15 @@ local INV_SCALE = 1 / 1024
 local I32_MIN = -2147483648 -- -2^31
 local I32_MAX = 2147483647 -- 2^31 - 1
 
-local function roundHalfSymmetric(scaled: number): number
-	local rounded = if scaled >= 0
-		then math.floor(scaled + 0.5)
-		else math.ceil(scaled - 0.5)
-	return math.clamp(rounded, I32_MIN, I32_MAX)
+local function roundHalfSymmetric(scaled: number): number?
+	local rounded = math.round(scaled)
+	if rounded >= I32_MIN and rounded <= I32_MAX then
+		return rounded
+	end
+	return nil
 end
 
-function FixedPoint.quantizeVec3I32(v: vector): (number, number, number)
+function FixedPoint.quantizeVec3I32(v: vector): (number?, number?, number?)
 	return
 		roundHalfSymmetric(v.x * SCALE),
 		roundHalfSymmetric(v.y * SCALE),

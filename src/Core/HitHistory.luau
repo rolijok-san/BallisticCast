@@ -24,42 +24,35 @@ local HitHistoryModule = {}
 
 local RING = 64
 local STRIDE = 7
-
-local lerped: { number } = table.create(STRIDE, 0)
-
-local function offsetOf(ids: { number }, n: number, id: number): number
-	for i = 1, n do
-		if ids[i] == id then
-			return (i - 1) * STRIDE
-		end
-	end
-	return -1
-end
+local MAX_SPAN = 0.25
 
 function HitHistoryModule.new(windowSec: number): HitHistory
+	local ring = math.max(RING, math.ceil(windowSec * 240) + 2)
+	local lerped: { number } = table.create(STRIDE, 0)
 	local emptyNumbers: { number } = {}
-	local times: { number } = table.create(RING, 0)
-	local counts: { number } = table.create(RING, 0)
-	local ids: { { number } } = table.create(RING, emptyNumbers)
-	local data: { { number } } = table.create(RING, emptyNumbers)
-	for i = 1, RING do
-		ids[i] = {}
+	local times: { number } = table.create(ring, 0)
+	local counts: { number } = table.create(ring, 0)
+	local slotIndex: { { [number]: number } } = table.create(ring) :: any
+	local data: { { number } } = table.create(ring, emptyNumbers)
+	for i = 1, ring do
+		slotIndex[i] = {}
 		data[i] = {}
 	end
 	local head = 0
 	local size = 0
 
 	local function slotOf(k: number): number
-		return (head - 1 - k) % RING + 1
+		return (head - 1 - k) % ring + 1
 	end
 
 	local function record(t: number, records: { Types.HitboxRecord }): ()
-		head = head % RING + 1
-		if size < RING then
+		head = head % ring + 1
+		if size < ring then
 			size += 1
 		end
 		local n = #records
-		local sid = ids[head]
+		local sid = slotIndex[head]
+		table.clear(sid)
 		local sd = data[head]
 		times[head] = t
 		counts[head] = n
@@ -68,7 +61,7 @@ function HitHistoryModule.new(windowSec: number): HitHistory
 			local c = rec.center
 			local e = if rec.kind == "Capsule" then rec.axisEnd else c
 			local o = (i - 1) * STRIDE
-			sid[i] = rec.id
+			sid[rec.id] = i
 			sd[o + 1] = c.x
 			sd[o + 2] = c.y
 			sd[o + 3] = c.z
@@ -91,22 +84,34 @@ function HitHistoryModule.new(windowSec: number): HitHistory
 			return nil, 0, 0, 0
 		end
 
-		local lo = slotOf(k)
-		local loOff = offsetOf(ids[lo], counts[lo], id)
-		if loOff < 0 then
+		if k == 0 and t - times[slotOf(0)] > MAX_SPAN then
 			return nil, 0, 0, 0
 		end
+
+		local lo = slotOf(k)
+		local loIdx = slotIndex[lo][id]
+		if loIdx == nil then
+			return nil, 0, 0, 0
+		end
+		local loOff = (loIdx - 1) * STRIDE
 
 		local d0 = data[lo]
 		local hiOff = -1
 		local hi = 0
 		if k > 0 then
 			hi = slotOf(k - 1)
-			hiOff = offsetOf(ids[hi], counts[hi], id)
+			local hiIdx = slotIndex[hi][id]
+			if hiIdx == nil then
+				return nil, 0, 0, 0
+			end
+			hiOff = (hiIdx - 1) * STRIDE
 		end
 
 		if hiOff >= 0 then
 			local span = times[hi] - times[lo]
+			if span > MAX_SPAN then
+				return nil, 0, 0, 0
+			end
 			local a = if span > 0 then (t - times[lo]) / span else 0
 			local d1 = data[hi]
 			for f = 1, STRIDE do

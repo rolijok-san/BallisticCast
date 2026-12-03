@@ -12,6 +12,14 @@ o888bood8P'  o88o     o8888o o888ooooood8 o888ooooood8 o888o 8""88888P'      o88
 
     Frame step scheduler, f64 time clock, Actor worker dispatch, and swept-collision runner
 
+    Time-of-impact handoff: one span is covered by totalSplits substeps fixed when the span opens (and reopened after a
+    ricochet rebase). A hit chain that fills the per-substep hop budget resumes from the first unresolved instant
+    instead of dropping the remainder, up to MAX_SPAN_HOPS hops per span; serial, Actor and fallback paths share this loop.
+    Closed ricochet orbits (corner traps) are resolved by cycle detection: when a rebase reproduces a recent base
+    position and velocity, the orbit is periodic and the projectile is settled deterministically at rest (zero velocity at
+    the last rebase point) instead of looping. MAX_SPAN_HOPS remains as a final safety net for non-recurring orbits; a span
+    still unresolved after that many hops frees the projectile through the expiry path on all three paths.
+
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights
@@ -54,7 +62,14 @@ local function resolveDebug(): DebugSink?
 	return nil
 end
 
-local DebugModule: DebugSink? = resolveDebug()
+local DebugModule: DebugSink? = nil
+
+local function getDebug(): DebugSink?
+	if DebugModule == nil then
+		DebugModule = resolveDebug()
+	end
+	return DebugModule
+end
 
 export type SlotStepOutput = {
 	slot: number,
@@ -63,6 +78,8 @@ export type SlotStepOutput = {
 	endY: number,
 	endZ: number,
 	expired: boolean,
+	settled: boolean,
+	terminated: boolean?,
 	hits: { Types.HitCandidate },
 	pierceUsed: number,
 	ricochetUsed: number,
@@ -137,7 +154,8 @@ export type WorkerBatchPayload = {
 export type ParallelPoolHandle = {
 	busy: boolean,
 	carryDt: number,
-	minCount: number,
+	shouldRun: (count: number) -> boolean,
+	destroy: () -> (),
 	run: (
 		stepper: Stepper,
 		entityStore: EntityStoreModule.EntityStore,
@@ -305,6 +323,8 @@ type SubstepLoopResult = {
 	startTime: number,
 	rebased: boolean,
 	terminated: boolean,
+	trapped: boolean,
+	settled: boolean,
 	pierceUsed: number,
 	ricochetUsed: number,
 	hits: { Types.HitCandidate },
@@ -327,11 +347,58 @@ type HopState = {
 	rebased: boolean,
 	terminated: boolean,
 	splitIdx: number,
+	totalSplits: number,
 	advancedSubTime: number,
 	activeSpan: SweptCollisionModule.SegmentSpan?,
 }
 
 local MAX_SUBSTEP_HOPS = 8
+local MAX_SPAN_HOPS = 64
+local MIN_TIME_ADVANCE = 1e-7
+
+local CYCLE_WINDOW = 16
+local CYCLE_EPSILON = 1e-6
+
+type RebaseCycleState = {
+	seen: { number },
+	count: number,
+}
+
+local function newRebaseCycleState(): RebaseCycleState
+	return {
+		seen = table.create(CYCLE_WINDOW * 6, 0),
+		count = 0,
+	}
+end
+
+local function detectRebaseCycle(hop: HopState, state: RebaseCycleState): boolean
+	local x0, y0, z0 = hop.x0, hop.y0, hop.z0
+	local vx0, vy0, vz0 = hop.vx0, hop.vy0, hop.vz0
+	local seen = state.seen
+	local count = state.count
+	local oldest = if count > CYCLE_WINDOW then count - CYCLE_WINDOW else 0
+	for s = oldest, count - 1 do
+		local o = (s % CYCLE_WINDOW) * 6
+		if math.abs(seen[o + 1] - x0) <= CYCLE_EPSILON
+			and math.abs(seen[o + 2] - y0) <= CYCLE_EPSILON
+			and math.abs(seen[o + 3] - z0) <= CYCLE_EPSILON
+			and math.abs(seen[o + 4] - vx0) <= CYCLE_EPSILON
+			and math.abs(seen[o + 5] - vy0) <= CYCLE_EPSILON
+			and math.abs(seen[o + 6] - vz0) <= CYCLE_EPSILON
+		then
+			return true
+		end
+	end
+	local w = (count % CYCLE_WINDOW) * 6
+	seen[w + 1] = x0
+	seen[w + 2] = y0
+	seen[w + 3] = z0
+	seen[w + 4] = vx0
+	seen[w + 5] = vy0
+	seen[w + 6] = vz0
+	state.count = count + 1
+	return false
+end
 
 local function invokeHit(cb: HitCallback?, slot: number, gen: number, hit: Types.HitCandidate): ()
 	if cb ~= nil then
@@ -353,6 +420,7 @@ type LoopScratch = {
 	hop: HopState,
 	substepSpan: SweptCollisionModule.SegmentSpan,
 	rebaseSpan: SweptCollisionModule.SegmentSpan,
+	cycle: RebaseCycleState,
 }
 
 local EMPTY_HITS: { Types.HitCandidate } = {}
@@ -428,6 +496,8 @@ local function newLoopScratch(): LoopScratch
 			startTime = 0,
 			rebased = false,
 			terminated = false,
+			trapped = false,
+			settled = false,
 			pierceUsed = 0,
 			ricochetUsed = 0,
 			hits = EMPTY_HITS,
@@ -449,11 +519,13 @@ local function newLoopScratch(): LoopScratch
 			rebased = false,
 			terminated = false,
 			splitIdx = 0,
+			totalSplits = 1,
 			advancedSubTime = 0,
 			activeSpan = nil,
 		},
 		substepSpan = newSpanBuffer(),
 		rebaseSpan = newSpanBuffer(),
+		cycle = newRebaseCycleState(),
 	}
 end
 
@@ -466,7 +538,6 @@ local function computeSubstepBounds(
 	firstPtB: vector
 ): (number, number, vector, vector, number)
 	local spanDuration = spanTEnd - cursorTime
-	local totalSplits = 1
 	if hop.splitIdx == 0 then
 		local gSq = cfg.gx * cfg.gx + cfg.gy * cfg.gy + cfg.gz * cfg.gz
 		local vSq = hop.vx0 * hop.vx0 + hop.vy0 * hop.vy0 + hop.vz0 * hop.vz0
@@ -486,9 +557,10 @@ local function computeSubstepBounds(
 			cfg.maxChord,
 			cfg.capSplits
 		)
-		totalSplits = math.max(1, sSplits, cSplits)
+		hop.totalSplits = math.max(1, sSplits, cSplits)
 	end
 
+	local totalSplits = hop.totalSplits
 	hop.splitIdx += 1
 	local remSplits = totalSplits - hop.splitIdx + 1
 	local subDt = spanDuration / (if remSplits > 0 then remSplits else 1)
@@ -532,7 +604,7 @@ local function applyCollisionBudgets(
 	cfg: SubstepLoopConfig,
 	collisionRes: SweptCollisionModule.CollisionStepResult,
 	hits: { Types.HitCandidate }
-): (boolean, boolean)
+): (boolean, boolean, { Types.HitCandidate })
 	local hc = collisionRes.hit
 	if hc ~= nil and hc.targetId ~= 0 then
 		hop.ignoreId = hc.targetId
@@ -550,19 +622,23 @@ local function applyCollisionBudgets(
 
 	if hc ~= nil then
 		if cfg.collectHits then
-			hits[#hits + 1] = hc
+			if hits == EMPTY_HITS then
+				hits = { hc }
+			else
+				hits[#hits + 1] = hc
+			end
 		end
 		if cfg.onSubstepHit ~= nil then
 			local hitFn: SubstepHitFn = cfg.onSubstepHit
 			if hitFn(hc, consumedRicochet, consumedPiercing, hop.ignoreId) then
 				hop.terminated = true
 				hop.activeSpan = nil
-				return consumedRicochet, consumedPiercing
+				return consumedRicochet, consumedPiercing, hits
 			end
 		end
 	end
 
-	return consumedRicochet, consumedPiercing
+	return consumedRicochet, consumedPiercing, hits
 end
 
 local function applyRicochetRebase(
@@ -655,15 +731,22 @@ local function runSpanSubstepLoop(cfg: SubstepLoopConfig, scratch: LoopScratch):
 	hop.advancedSubTime = cfg.spanTStart
 	hop.activeSpan = nil
 
-	local hits: { Types.HitCandidate } = if cfg.collectHits then {} else EMPTY_HITS
+	local hits: { Types.HitCandidate } = EMPTY_HITS
 	local cursorTime = cfg.spanTStart
 	local spanTEnd = cfg.spanTEnd
 	local substepSpan = scratch.substepSpan
 	local rebaseSpan = scratch.rebaseSpan
+	local spanHops = 0
+	local trapped = false
+	local settled = false
+	local cycleState = scratch.cycle
+	cycleState.count = 0
 
 	while cursorTime < spanTEnd and not hop.terminated do
 		local firstPtA = if hop.splitIdx == 0
-			then ClosedFormLTI.evalPos(hop.x0, hop.y0, hop.z0, hop.vx0, hop.vy0, hop.vz0, cfg.gx, cfg.gy, cfg.gz, cfg.k, cursorTime - hop.startTime)
+			then (if cursorTime == hop.startTime
+				then vector.create(hop.x0, hop.y0, hop.z0)
+				else ClosedFormLTI.evalPos(hop.x0, hop.y0, hop.z0, hop.vx0, hop.vy0, hop.vz0, cfg.gx, cfg.gy, cfg.gz, cfg.k, cursorTime - hop.startTime))
 			else vector.zero
 		local firstPtB = if hop.splitIdx == 0
 			then ClosedFormLTI.evalPos(hop.x0, hop.y0, hop.z0, hop.vx0, hop.vy0, hop.vz0, cfg.gx, cfg.gy, cfg.gz, cfg.k, spanTEnd - hop.startTime)
@@ -689,6 +772,7 @@ local function runSpanSubstepLoop(cfg: SubstepLoopConfig, scratch: LoopScratch):
 		hop.advancedSubTime = subB
 
 		local hops = 0
+		local subCursor = subA
 		while hop.activeSpan ~= nil and hops < MAX_SUBSTEP_HOPS do
 			hops += 1
 			local currentSpan: SweptCollisionModule.SegmentSpan = hop.activeSpan
@@ -704,7 +788,8 @@ local function runSpanSubstepLoop(cfg: SubstepLoopConfig, scratch: LoopScratch):
 				cfg.raycastFn
 			)
 
-			local consumedRicochet, consumedPiercing = applyCollisionBudgets(hop, cfg, collisionRes, hits)
+			local consumedRicochet, consumedPiercing
+			consumedRicochet, consumedPiercing, hits = applyCollisionBudgets(hop, cfg, collisionRes, hits)
 			if hop.terminated then
 				break
 			end
@@ -713,12 +798,34 @@ local function runSpanSubstepLoop(cfg: SubstepLoopConfig, scratch: LoopScratch):
 			local continueSpan = collisionRes.continueSpan
 			if consumedRicochet and hc ~= nil then
 				applyRicochetRebase(hop, cfg, rebaseSpan, hc, continueSpan, subB)
+				if detectRebaseCycle(hop, cycleState) then
+					hop.vx0, hop.vy0, hop.vz0 = 0, 0, 0
+					hop.curX, hop.curY, hop.curZ = hop.x0, hop.y0, hop.z0
+					hop.activeSpan = nil
+					settled = true
+					break
+				end
+				subCursor = hop.startTime
 			elseif continueSpan ~= nil then
 				hop.curX = continueSpan.bx
 				hop.curY = continueSpan.by
 				hop.curZ = continueSpan.bz
-				hop.activeSpan = continueSpan
-				hop.advancedSubTime = continueSpan.tEnd
+				if continueSpan.tStart <= subCursor then
+					local nudgedStart = math.min(subB, subCursor + MIN_TIME_ADVANCE)
+					if nudgedStart >= continueSpan.tEnd then
+						hop.activeSpan = nil
+						hop.advancedSubTime = subB
+					else
+						continueSpan.tStart = nudgedStart
+						subCursor = nudgedStart
+						hop.activeSpan = continueSpan
+						hop.advancedSubTime = continueSpan.tEnd
+					end
+				else
+					subCursor = continueSpan.tStart
+					hop.activeSpan = continueSpan
+					hop.advancedSubTime = continueSpan.tEnd
+				end
 			else
 				if hc ~= nil and not consumedPiercing and not consumedRicochet then
 					hop.curX = hc.position.x
@@ -734,12 +841,35 @@ local function runSpanSubstepLoop(cfg: SubstepLoopConfig, scratch: LoopScratch):
 			end
 		end
 
+		spanHops += hops
+		local pending = hop.activeSpan
+		if pending ~= nil and not hop.terminated then
+			local resumeTime = if pending.tStart > cursorTime
+				then pending.tStart
+				else math.min(spanTEnd, cursorTime + MIN_TIME_ADVANCE)
+			if spanHops < MAX_SPAN_HOPS and resumeTime < spanTEnd then
+				hop.advancedSubTime = resumeTime
+				hop.splitIdx = 0
+			elseif resumeTime >= spanTEnd then
+				hop.activeSpan = nil
+				hop.advancedSubTime = spanTEnd
+			else
+				trapped = true
+			end
+		end
+
 		if cfg.onSubstepBounds ~= nil then
 			local boundsFn: SubstepBoundsFn = cfg.onSubstepBounds
 			boundsFn(subA, subB, subPtA, subPtB)
 		end
 
-		cursorTime = hop.advancedSubTime
+		if trapped or settled then
+			break
+		end
+
+		cursorTime = if hop.advancedSubTime > cursorTime
+			then hop.advancedSubTime
+			else math.min(spanTEnd, cursorTime + MIN_TIME_ADVANCE)
 	end
 
 	local result = scratch.result
@@ -755,6 +885,8 @@ local function runSpanSubstepLoop(cfg: SubstepLoopConfig, scratch: LoopScratch):
 	result.startTime = hop.startTime
 	result.rebased = hop.rebased
 	result.terminated = hop.terminated
+	result.trapped = trapped
+	result.settled = settled
 	result.pierceUsed = cfg.pCap - hop.pierceRem
 	result.ricochetUsed = cfg.rCap - hop.ricochetRem
 	result.hits = hits
@@ -771,6 +903,8 @@ function StepperModule.new(config: StepperConfig?): Stepper
 		tickId: number,
 		remaining: number,
 		completedBatchIds: { [number]: boolean },
+		results: { [number]: { SlotStepOutput } },
+		jobIds: { [number]: boolean },
 		entityStore: EntityStoreModule.EntityStore,
 		onHit: HitCallback?,
 		onExpire: LifecycleCallback?,
@@ -780,7 +914,8 @@ function StepperModule.new(config: StepperConfig?): Stepper
 
 	local pooledBarrierEvent = Instance.new("BindableEvent")
 	local activeBarrier: ActiveBarrier? = nil
-	local pendingResultsByBatchId: { [number]: { SlotStepOutput } } = {}
+	local pendingCarryDt = 0
+	local nextBatchId = 0
 	local defaultCollision = SweptCollisionModule.new()
 	local loopScratch = newLoopScratch()
 
@@ -844,7 +979,14 @@ function StepperModule.new(config: StepperConfig?): Stepper
 		dispatchHandler = handler
 	end
 
+	local cachedTickId = -1
+	local cachedHbGrid: HitboxGridModule.HitboxGrid? = nil
+	local cachedWorldGrid: WorldGridModule.WorldGrid? = nil
+
 	local function reconstructGrids(job: WorkerBatchJob): (HitboxGridModule.HitboxGrid, WorldGridModule.WorldGrid)
+		if cachedTickId == job.tickId and cachedHbGrid ~= nil and cachedWorldGrid ~= nil then
+			return cachedHbGrid, cachedWorldGrid
+		end
 		local hbGrid = HitboxGridModule.new((job.hitboxCellSize :: number?) or 16)
 		local wGrid = WorldGridModule.new((job.worldCellSize :: number?) or 32)
 		if job.hitboxRecords ~= nil then
@@ -860,6 +1002,11 @@ function StepperModule.new(config: StepperConfig?): Stepper
 					vector.create(box.maxX, box.maxY, box.maxZ)
 				)
 			end
+		end
+		if job.hitboxRecords ~= nil or job.staticBoxes ~= nil then
+			cachedTickId = job.tickId
+			cachedHbGrid = hbGrid
+			cachedWorldGrid = wGrid
 		end
 		return hbGrid, wGrid
 	end
@@ -891,7 +1038,6 @@ function StepperModule.new(config: StepperConfig?): Stepper
 				local off8 = item.slot * 8
 				local off4 = item.slot * 4
 				local hits = item.hits
-				local hadUnconsumedHit = false
 				for h = 1, #hits do
 					local hc = hits[h]
 					if hc.targetId ~= 0 then
@@ -901,11 +1047,9 @@ function StepperModule.new(config: StepperConfig?): Stepper
 						dbg.logHit(item.slot, tostring(hc.targetId), "worker_candidate", tostring(hc.hitKind), "worker_apply", false)
 					end
 					invokeHit(onHit, item.slot, item.gen, hc)
-					if not entityStore.isAlive(item.slot, item.gen) then
-						hadUnconsumedHit = false
+					if not entityStore.isAlive(item.slot, item.gen) or buffer.readf64(entityStore.tEnd, off8) == -math.huge then
 						break
 					end
-					hadUnconsumedHit = true
 				end
 				if entityStore.isAlive(item.slot, item.gen) then
 					if item.rebased
@@ -950,7 +1094,7 @@ function StepperModule.new(config: StepperConfig?): Stepper
 						if entityStore.free(item.slot, item.gen) then
 							invokeLifecycle(onExpire, item.slot, item.gen)
 						end
-					elseif hadUnconsumedHit and item.pierceUsed == 0 and item.ricochetUsed == 0 then
+					elseif item.terminated == true then
 						if entityStore.free(item.slot, item.gen) then
 							invokeLifecycle(onTerminate, item.slot, item.gen)
 						end
@@ -962,21 +1106,11 @@ function StepperModule.new(config: StepperConfig?): Stepper
 
 	local function completeWorkerBatch(batchId: number, batchResults: { SlotStepOutput }): ()
 		local barrier = activeBarrier
-		if barrier == nil then
-			pendingResultsByBatchId[batchId] = batchResults
-			return
-		end
-		if barrier.completedBatchIds[batchId] then
+		if barrier == nil or not barrier.jobIds[batchId] or barrier.completedBatchIds[batchId] then
 			return
 		end
 		barrier.completedBatchIds[batchId] = true
-		applyWorkerResults(
-			barrier.entityStore,
-			batchResults,
-			barrier.onHit,
-			barrier.onExpire,
-			barrier.onTerminate
-		)
+		barrier.results[batchId] = batchResults
 		barrier.remaining = math.max(0, barrier.remaining - 1)
 		if barrier.remaining <= 0 then
 			barrier.event:Fire()
@@ -1002,13 +1136,12 @@ function StepperModule.new(config: StepperConfig?): Stepper
 		end
 		local resolvedCollision = collision or defaultCollision
 
-		local outputs: { SlotStepOutput } = {}
 		local count = #job.slots
+		local outputs: { SlotStepOutput } = table.create(count) :: any
 		local maxChord = self.maxChordLength
 		local sagEps = self.sagittaEpsilon
 		local capSplits = self.maxSplits
 		local stepDt = job.dt
-		local tNow = job.now
 		local pCap = job.pierceCap
 		local rCap = job.ricochetCap
 		local reEps = job.reentryEpsilon
@@ -1092,13 +1225,15 @@ function StepperModule.new(config: StepperConfig?): Stepper
 
 			local res = runSpanSubstepLoop(loopCfg, loopScratch)
 
-			outputs[#outputs + 1] = {
+			outputs[i] = {
 				slot = slot,
 				gen = gen,
 				endX = res.endX,
 				endY = res.endY,
 				endZ = res.endZ,
-				expired = tNow >= spanTEnd,
+				expired = res.trapped,
+				settled = res.settled,
+				terminated = res.terminated,
 				hits = res.hits,
 				pierceUsed = res.pierceUsed,
 				ricochetUsed = res.ricochetUsed,
@@ -1166,43 +1301,43 @@ function StepperModule.new(config: StepperConfig?): Stepper
 			then (wgAny.getStaticBounds :: any)()
 			else nil
 
-		local jobIndex = 0
 		local cursor = 0
 
 		while cursor < activeCount do
-			jobIndex += 1
-			local slots: { number } = {}
-			local gens: { number } = {}
-			local startXs: { number } = {}
-			local startYs: { number } = {}
-			local startZs: { number } = {}
-			local endXs: { number } = {}
-			local endYs: { number } = {}
-			local endZs: { number } = {}
-			local tStarts: { number } = {}
-			local tEnds: { number } = {}
-			local flagsList: { number } = {}
-			local projRadii: { number } = {}
-			local castShapes: { any } = {}
-			local castSizes: { vector? } = {}
-			local ignoreTargets: { number } = {}
-			local hasDynamicList: { boolean } = {}
-			local baseXs: { number } = {}
-			local baseYs: { number } = {}
-			local baseZs: { number } = {}
-			local velXs: { number } = {}
-			local velYs: { number } = {}
-			local velZs: { number } = {}
-			local drags: { number } = {}
-			local gravXs: { number } = {}
-			local gravYs: { number } = {}
-			local gravZs: { number } = {}
-			local tBases: { number } = {}
-
+			nextBatchId += 1
 			local limit = cursor + size
 			if limit > activeCount then
 				limit = activeCount
 			end
+			local chunkLen = limit - cursor
+
+			local slots: { number } = table.create(chunkLen) :: any
+			local gens: { number } = table.create(chunkLen) :: any
+			local startXs: { number } = table.create(chunkLen) :: any
+			local startYs: { number } = table.create(chunkLen) :: any
+			local startZs: { number } = table.create(chunkLen) :: any
+			local endXs: { number } = table.create(chunkLen) :: any
+			local endYs: { number } = table.create(chunkLen) :: any
+			local endZs: { number } = table.create(chunkLen) :: any
+			local tStarts: { number } = table.create(chunkLen) :: any
+			local tEnds: { number } = table.create(chunkLen) :: any
+			local flagsList: { number } = table.create(chunkLen) :: any
+			local projRadii: { number } = table.create(chunkLen) :: any
+			local castShapes: { any } = table.create(chunkLen) :: any
+			local castSizes: { vector? } = table.create(chunkLen) :: any
+			local ignoreTargets: { number } = table.create(chunkLen) :: any
+			local hasDynamicList: { boolean } = table.create(chunkLen) :: any
+			local baseXs: { number } = table.create(chunkLen) :: any
+			local baseYs: { number } = table.create(chunkLen) :: any
+			local baseZs: { number } = table.create(chunkLen) :: any
+			local velXs: { number } = table.create(chunkLen) :: any
+			local velYs: { number } = table.create(chunkLen) :: any
+			local velZs: { number } = table.create(chunkLen) :: any
+			local drags: { number } = table.create(chunkLen) :: any
+			local gravXs: { number } = table.create(chunkLen) :: any
+			local gravYs: { number } = table.create(chunkLen) :: any
+			local gravZs: { number } = table.create(chunkLen) :: any
+			local tBases: { number } = table.create(chunkLen) :: any
 
 			local countInJob = 0
 			for d = cursor, limit - 1 do
@@ -1245,8 +1380,8 @@ function StepperModule.new(config: StepperConfig?): Stepper
 						tEnds[countInJob] = if tCurr < endTime then tCurr else endTime
 						flagsList[countInJob] = pFlags
 						projRadii[countInJob] = defaultRad
-						castShapes[countInJob] = defaultShape
-						castSizes[countInJob] = defaultSize
+						castShapes[countInJob] = entityStore.castShapes[slot] or defaultShape
+						castSizes[countInJob] = entityStore.castSizes[slot] or defaultSize
 						ignoreTargets[countInJob] = buffer.readu32(lastHitBuf, off4)
 						hasDynamicList[countInJob] = bit32.band(pFlags, Types.FlagBits.DYNAMIC_WORLD) ~= 0
 						baseXs[countInJob] = x0
@@ -1266,7 +1401,7 @@ function StepperModule.new(config: StepperConfig?): Stepper
 
 			if countInJob > 0 then
 				jobs[#jobs + 1] = {
-					batchId = jobIndex,
+					batchId = nextBatchId,
 					tickId = currentTick,
 					dt = stepDt,
 					now = tCurr,
@@ -1327,6 +1462,12 @@ function StepperModule.new(config: StepperConfig?): Stepper
 		raycastFilter: { Instance }?
 	): number
 		local stepDt = if dt > 0 then dt else 0
+		if activeBarrier ~= nil then
+			pendingCarryDt += stepDt
+			return 0
+		end
+		stepDt += pendingCarryDt
+		pendingCarryDt = 0
 		local pool = self.pool
 		if pool ~= nil then
 			if pool.busy then
@@ -1335,7 +1476,7 @@ function StepperModule.new(config: StepperConfig?): Stepper
 			end
 			stepDt += pool.carryDt
 			pool.carryDt = 0
-			if raycastFn ~= nil or entityStore.activeCount < pool.minCount then
+			if raycastFn ~= nil or not pool.shouldRun(entityStore.activeCount) then
 				return self.stepSerial(
 					entityStore,
 					hitboxGrid,
@@ -1384,10 +1525,17 @@ function StepperModule.new(config: StepperConfig?): Stepper
 		end
 
 		local completedBatchIds: { [number]: boolean } = {}
+		local results: { [number]: { SlotStepOutput } } = {}
+		local jobIds: { [number]: boolean } = {}
+		for j = 1, #jobs do
+			jobIds[jobs[j].batchId] = true
+		end
 		local barrier: ActiveBarrier = {
 			tickId = self.tickId,
 			remaining = #jobs,
 			completedBatchIds = completedBatchIds,
+			results = results,
+			jobIds = jobIds,
 			entityStore = entityStore,
 			onHit = onHit,
 			onExpire = onExpire,
@@ -1400,22 +1548,18 @@ function StepperModule.new(config: StepperConfig?): Stepper
 		local handler = dispatchHandler
 		local processed = 0
 		local fallbackJobs: { WorkerBatchJob } = {}
+		local seeded: { [Actor]: boolean } = {}
 
 		for j = 1, #jobs do
 			local job = jobs[j]
 			processed += #job.slots
-			local early = pendingResultsByBatchId[job.batchId]
-			if early ~= nil then
-				pendingResultsByBatchId[job.batchId] = nil
-				completedBatchIds[job.batchId] = true
-				applyWorkerResults(entityStore, early, onHit, onExpire, onTerminate)
-				barrier.remaining = math.max(0, barrier.remaining - 1)
-				continue
-			end
-
 			local dispatched = false
 			if handler ~= nil and actorCount > 0 then
 				local targetActor = self.actors[((j - 1) % actorCount) + 1]
+				if seeded[targetActor] then
+					job.hitboxRecords = nil
+					job.staticBoxes = nil
+				end
 				dispatched = handler(targetActor, {
 					job = job,
 					maxChordLength = self.maxChordLength,
@@ -1423,6 +1567,9 @@ function StepperModule.new(config: StepperConfig?): Stepper
 					maxSplits = self.maxSplits,
 					raycastFilter = raycastFilter,
 				})
+				if dispatched then
+					seeded[targetActor] = true
+				end
 			end
 
 			if not dispatched then
@@ -1434,8 +1581,7 @@ function StepperModule.new(config: StepperConfig?): Stepper
 			local fbJob = fallbackJobs[f]
 			if not completedBatchIds[fbJob.batchId] then
 				completedBatchIds[fbJob.batchId] = true
-				local fbResults = evaluateWorkerJob(fbJob, hitboxGrid, worldGrid, collision, raycastFn)
-				applyWorkerResults(entityStore, fbResults, onHit, onExpire, onTerminate)
+				results[fbJob.batchId] = evaluateWorkerJob(fbJob, hitboxGrid, worldGrid, collision, raycastFn)
 				barrier.remaining = math.max(0, barrier.remaining - 1)
 			end
 		end
@@ -1448,14 +1594,20 @@ function StepperModule.new(config: StepperConfig?): Stepper
 					local remJob = jobs[j]
 					if not completedBatchIds[remJob.batchId] then
 						completedBatchIds[remJob.batchId] = true
-						local fallbackResults = evaluateWorkerJob(remJob, hitboxGrid, worldGrid, collision, raycastFn)
-						applyWorkerResults(entityStore, fallbackResults, onHit, onExpire, onTerminate)
+						results[remJob.batchId] = evaluateWorkerJob(remJob, hitboxGrid, worldGrid, collision, raycastFn)
 					end
 				end
 				barrier.remaining = 0
 				break
 			end
 			pooledBarrierEvent.Event:Wait()
+		end
+
+		for j = 1, #jobs do
+			local batchResults = results[jobs[j].batchId]
+			if batchResults ~= nil then
+				applyWorkerResults(entityStore, batchResults, onHit, onExpire, onTerminate)
+			end
 		end
 
 		activeBarrier = nil
@@ -1536,7 +1688,7 @@ function StepperModule.new(config: StepperConfig?): Stepper
 				dbg.logHit(curSlot, tostring(hc.targetId), reason, tostring(hc.hitKind), "stepSerial", false)
 			end
 			invokeHit(onHit, curSlot, curGen, hc)
-			if not entityStore.isAlive(curSlot, curGen) then
+			if not entityStore.isAlive(curSlot, curGen) or buffer.readf64(tEndBuf, curOff8) == -math.huge then
 				unconsumedHit = false
 				return true
 			end
@@ -1546,7 +1698,7 @@ function StepperModule.new(config: StepperConfig?): Stepper
 
 		local handleSubstepBounds: SubstepBoundsFn? = if dbg ~= nil and dbg.getVerbosity() ~= "Off"
 			then function(subA: number, subB: number, subPtA: vector, subPtB: vector): ()
-				local sink = DebugModule
+				local sink = getDebug()
 				if sink ~= nil then
 					local dtA = math.max(0, subA - curInitStart)
 					local dtB = math.max(0, subB - curInitStart)
@@ -1635,8 +1787,8 @@ function StepperModule.new(config: StepperConfig?): Stepper
 				loopCfg.stepDt = stepDt
 				loopCfg.pFlags = pFlags
 				loopCfg.projRad = defaultRad
-				loopCfg.castShape = defaultShape
-				loopCfg.castSize = defaultSize
+				loopCfg.castShape = entityStore.castShapes[slot] or defaultShape
+				loopCfg.castSize = entityStore.castSizes[slot] or defaultSize
 				loopCfg.hasDynamic = hasDynamic
 				loopCfg.maxChord = maxChord
 				loopCfg.sagEps = sagEps
@@ -1668,7 +1820,12 @@ function StepperModule.new(config: StepperConfig?): Stepper
 				local res = runSpanSubstepLoop(loopCfg, loopScratch)
 
 				local terminated = res.terminated
-				if unconsumedHit and res.pierceUsed == 0 and res.ricochetUsed == 0 then
+				if res.trapped and not terminated then
+					if entityStore.free(slot, slotGen) then
+						invokeLifecycle(onExpire, slot, slotGen)
+					end
+					terminated = true
+				elseif unconsumedHit or terminated then
 					if entityStore.free(slot, slotGen) then
 						invokeLifecycle(onTerminate, slot, slotGen)
 					end
