@@ -1030,7 +1030,7 @@ function StepperModule.new(config: StepperConfig?): Stepper
 		local gravYBuf = entityStore.gravY
 		local gravZBuf = entityStore.gravZ
 		local dragBuf = entityStore.drag
-		local dbg: DebugSink? = DebugModule
+		local dbg: DebugSink? = getDebug()
 
 		for i = 1, #results do
 			local item = results[i]
@@ -1137,7 +1137,9 @@ function StepperModule.new(config: StepperConfig?): Stepper
 		local resolvedCollision = collision or defaultCollision
 
 		local count = #job.slots
-		local outputs: { SlotStepOutput } = table.create(count) :: any
+		local outputs: { SlotStepOutput } = {}
+        local sink = DebugModule
+        local keepAll = sink ~= nil and sink.getVerbosity() ~= "Off"
 		local maxChord = self.maxChordLength
 		local sagEps = self.sagittaEpsilon
 		local capSplits = self.maxSplits
@@ -1224,8 +1226,9 @@ function StepperModule.new(config: StepperConfig?): Stepper
 			loopCfg.onSubstepBounds = nil
 
 			local res = runSpanSubstepLoop(loopCfg, loopScratch)
-
-			outputs[i] = {
+            
+			if keepAll or #res.hits > 0 or res.rebased or res.trapped then
+	outputs[#outputs + 1] = {
 				slot = slot,
 				gen = gen,
 				endX = res.endX,
@@ -1247,6 +1250,7 @@ function StepperModule.new(config: StepperConfig?): Stepper
 				tBase = if res.rebased then res.startTime else nil,
 			}
 		end
+	end
 
 		return outputs
 	end
@@ -1448,6 +1452,25 @@ function StepperModule.new(config: StepperConfig?): Stepper
 		return jobs
 	end
 
+	local function expireDue(entityStore: EntityStoreModule.EntityStore, cutoff: number, onExpire: LifecycleCallback?): ()
+		local denseBuf = entityStore.denseActive
+		local tEndBuf = entityStore.tEnd
+		local genBuf = entityStore.gen
+		local d = 0
+		while d < entityStore.activeCount do
+			local slot = buffer.readu32(denseBuf, d * 4)
+			local slotGen = buffer.readu32(genBuf, slot * 4)
+			local endTime = buffer.readf64(tEndBuf, slot * 8)
+			if cutoff >= endTime then
+				if entityStore.free(slot, slotGen) then
+					invokeLifecycle(onExpire, slot, slotGen)
+				end
+			else
+				d += 1
+			end
+		end
+	end
+
 	local function stepWithActors(
 		entityStore: EntityStoreModule.EntityStore,
 		hitboxGrid: HitboxGridModule.HitboxGrid,
@@ -1493,34 +1516,29 @@ function StepperModule.new(config: StepperConfig?): Stepper
 		local tCurr = advanceClock(stepDt)
 		hitboxGrid.beginTick(self.tickId, stepDt)
 
-		local denseBuf = entityStore.denseActive
-		local tEndBuf = entityStore.tEnd
-		local genBuf = entityStore.gen
-		local d = 0
-		while d < entityStore.activeCount do
-			local slot = buffer.readu32(denseBuf, d * 4)
-			local slotGen = buffer.readu32(genBuf, slot * 4)
-			local endTime = buffer.readf64(tEndBuf, slot * 8)
-			if tCurr >= endTime then
-				if entityStore.free(slot, slotGen) then
-					invokeLifecycle(onExpire, slot, slotGen)
-				end
-			else
-				d += 1
-			end
-		end
+		expireDue(entityStore, tCurr - stepDt, onExpire)
 
 		if stepDt <= 0 or entityStore.activeCount <= 0 then
 			return 0
 		end
 
 		if pool ~= nil then
-			return pool.run(self, entityStore, hitboxGrid, worldGrid, collision, stepDt, onHit, onExpire, onTerminate)
+			local ran = pool.run(self, entityStore, hitboxGrid, worldGrid, collision, stepDt, onHit, onExpire, onTerminate)
+			expireDue(entityStore, tCurr, onExpire)
+			return ran
 		end
 
 		local effectiveChunk = if chunkSize ~= nil and chunkSize > 0 then chunkSize else self.actorChunkSize
-		local jobs = buildWorkerJobs(entityStore, stepDt, effectiveChunk, hitboxGrid, worldGrid)
+		local canDispatch = dispatchHandler ~= nil and #self.actors > 0
+		local jobs = buildWorkerJobs(
+			entityStore,
+			stepDt,
+			effectiveChunk,
+			if canDispatch then hitboxGrid else nil,
+			if canDispatch then worldGrid else nil
+		)
 		if #jobs == 0 then
+			expireDue(entityStore, tCurr, onExpire)
 			return 0
 		end
 
@@ -1544,73 +1562,82 @@ function StepperModule.new(config: StepperConfig?): Stepper
 		}
 		activeBarrier = barrier
 
-		local actorCount = #self.actors
-		local handler = dispatchHandler
 		local processed = 0
-		local fallbackJobs: { WorkerBatchJob } = {}
-		local seeded: { [Actor]: boolean } = {}
+		local ok, err = xpcall(function()
+			local actorCount = #self.actors
+			local handler = dispatchHandler
+			local fallbackJobs: { WorkerBatchJob } = {}
+			local seeded: { [Actor]: boolean } = {}
 
-		for j = 1, #jobs do
-			local job = jobs[j]
-			processed += #job.slots
-			local dispatched = false
-			if handler ~= nil and actorCount > 0 then
-				local targetActor = self.actors[((j - 1) % actorCount) + 1]
-				if seeded[targetActor] then
-					job.hitboxRecords = nil
-					job.staticBoxes = nil
-				end
-				dispatched = handler(targetActor, {
-					job = job,
-					maxChordLength = self.maxChordLength,
-					sagittaEpsilon = self.sagittaEpsilon,
-					maxSplits = self.maxSplits,
-					raycastFilter = raycastFilter,
-				})
-				if dispatched then
-					seeded[targetActor] = true
-				end
-			end
-
-			if not dispatched then
-				fallbackJobs[#fallbackJobs + 1] = job
-			end
-		end
-
-		for f = 1, #fallbackJobs do
-			local fbJob = fallbackJobs[f]
-			if not completedBatchIds[fbJob.batchId] then
-				completedBatchIds[fbJob.batchId] = true
-				results[fbJob.batchId] = evaluateWorkerJob(fbJob, hitboxGrid, worldGrid, collision, raycastFn)
-				barrier.remaining = math.max(0, barrier.remaining - 1)
-			end
-		end
-
-		local waitStart = os.clock()
-		local MAX_BARRIER_WAIT_SEC = 0.25
-		while barrier.remaining > 0 do
-			if (os.clock() - waitStart) >= MAX_BARRIER_WAIT_SEC then
-				for j = 1, #jobs do
-					local remJob = jobs[j]
-					if not completedBatchIds[remJob.batchId] then
-						completedBatchIds[remJob.batchId] = true
-						results[remJob.batchId] = evaluateWorkerJob(remJob, hitboxGrid, worldGrid, collision, raycastFn)
+			for j = 1, #jobs do
+				local job = jobs[j]
+				processed += #job.slots
+				local dispatched = false
+				if handler ~= nil and actorCount > 0 then
+					local targetActor = self.actors[((j - 1) % actorCount) + 1]
+					if seeded[targetActor] then
+						job.hitboxRecords = nil
+						job.staticBoxes = nil
+					end
+					dispatched = handler(targetActor, {
+						job = job,
+						maxChordLength = self.maxChordLength,
+						sagittaEpsilon = self.sagittaEpsilon,
+						maxSplits = self.maxSplits,
+						raycastFilter = raycastFilter,
+					})
+					if dispatched then
+						seeded[targetActor] = true
 					end
 				end
-				barrier.remaining = 0
-				break
-			end
-			pooledBarrierEvent.Event:Wait()
-		end
 
-		for j = 1, #jobs do
-			local batchResults = results[jobs[j].batchId]
-			if batchResults ~= nil then
-				applyWorkerResults(entityStore, batchResults, onHit, onExpire, onTerminate)
+				if not dispatched then
+					fallbackJobs[#fallbackJobs + 1] = job
+				end
 			end
-		end
+
+			for f = 1, #fallbackJobs do
+				local fbJob = fallbackJobs[f]
+				if not completedBatchIds[fbJob.batchId] then
+					completedBatchIds[fbJob.batchId] = true
+					results[fbJob.batchId] = evaluateWorkerJob(fbJob, hitboxGrid, worldGrid, collision, raycastFn)
+					barrier.remaining = math.max(0, barrier.remaining - 1)
+				end
+			end
+
+			local waitStart = os.clock()
+			local MAX_BARRIER_WAIT_SEC = 0.25
+			while barrier.remaining > 0 do
+				if (os.clock() - waitStart) >= MAX_BARRIER_WAIT_SEC then
+					for j = 1, #jobs do
+						local remJob = jobs[j]
+						if not completedBatchIds[remJob.batchId] then
+							completedBatchIds[remJob.batchId] = true
+							results[remJob.batchId] = evaluateWorkerJob(remJob, hitboxGrid, worldGrid, collision, raycastFn)
+						end
+					end
+					barrier.remaining = 0
+					break
+				end
+				task.delay(MAX_BARRIER_WAIT_SEC - (os.clock() - waitStart), function()
+					pooledBarrierEvent:Fire()
+				end)
+				pooledBarrierEvent.Event:Wait()
+			end
+
+			for j = 1, #jobs do
+				local batchResults = results[jobs[j].batchId]
+				if batchResults ~= nil then
+					applyWorkerResults(entityStore, batchResults, onHit, onExpire, onTerminate)
+				end
+			end
+			expireDue(entityStore, tCurr, onExpire)
+		end, debug.traceback)
 
 		activeBarrier = nil
+		if not ok then
+			error(err, 0)
+		end
 
 		return processed
 	end
@@ -1657,7 +1684,7 @@ function StepperModule.new(config: StepperConfig?): Stepper
 		local defaultRad = self.defaultProjRadius
 		local defaultShape: SweptCollisionModule.CastShape = self.defaultCastShape
 		local defaultSize = self.defaultCastSize
-		local dbg: DebugSink? = DebugModule
+		local dbg: DebugSink? = getDebug()
 
 		local loopCfg = loopScratch.cfg
 		local curSlot = 0
@@ -1747,11 +1774,10 @@ function StepperModule.new(config: StepperConfig?): Stepper
 			local startTime = buffer.readf64(t0Buf, off8)
 			local endTime = buffer.readf64(tEndBuf, off8)
 
-			if tCurr >= endTime then
-				if entityStore.free(slot, slotGen) then
-					invokeLifecycle(onExpire, slot, slotGen)
-				end
-			elseif tCurr > startTime and stepDt > 0 then
+			local spanTStart = math.max(tPrev, startTime)
+			local spanTEnd = math.min(tCurr, endTime)
+
+			if stepDt > 0 and spanTEnd > spanTStart then
 				processed += 1
 				local x0 = buffer.readf64(pos0XBuf, off8)
 				local y0 = buffer.readf64(pos0YBuf, off8)
@@ -1766,8 +1792,6 @@ function StepperModule.new(config: StepperConfig?): Stepper
 				local pFlags = buffer.readu16(flagsBuf, off2)
 
 				local initStartTime = startTime
-				local spanTStart = if tPrev > startTime then tPrev else startTime
-				local spanTEnd = if tCurr < endTime then tCurr else endTime
 				local hasDynamic = bit32.band(pFlags, Types.FlagBits.DYNAMIC_WORLD) ~= 0
 				unconsumedHit = false
 				curSlot = slot
@@ -1842,8 +1866,19 @@ function StepperModule.new(config: StepperConfig?): Stepper
 					buffer.writef64(t0Buf, off8, res.startTime)
 				end
 
+				if not terminated and tCurr >= endTime then
+					if entityStore.free(slot, slotGen) then
+						invokeLifecycle(onExpire, slot, slotGen)
+					end
+					terminated = true
+				end
+
 				if not terminated then
 					d += 1
+				end
+			elseif tCurr >= endTime then
+				if entityStore.free(slot, slotGen) then
+					invokeLifecycle(onExpire, slot, slotGen)
 				end
 			else
 				d += 1

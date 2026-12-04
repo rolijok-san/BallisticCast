@@ -82,16 +82,25 @@ local SweptCollisionModule = {}
 
 local EMPTY_FILTER: { Instance } = {}
 
--- Studs of wall per pierce-cost multiple.
--- 0 = per-surface pricing (a 1-stud and a 100-stud wall cost the same single pierce).
--- > 0 = cost becomes ceil(tableCost * max(1, thickness / THICKNESS_UNIT)) and re-entry resumes just past the exit face.
+local NO_HIT: CollisionStepResult = table.freeze({
+	hit = nil,
+	continueSpan = nil,
+	newVelX = nil,
+	newVelY = nil,
+	newVelZ = nil,
+	newPosX = nil,
+	newPosY = nil,
+	newPosZ = nil,
+	consumePiercing = false,
+	consumeRicochet = false,
+	pierceCost = 1,
+})
+
 local THICKNESS_UNIT = 0
 
 local backParams = RaycastParams.new()
 backParams.FilterType = Enum.RaycastFilterType.Include
 
--- Chord length through `inst` from the hit point toward the span end: one reverse cast from the far end, filtered to that part.
--- No back hit means the part extends past the span end, so the whole remaining chord counts.
 local function wallThickness(
 	inst: Instance,
 	hx: number,
@@ -147,20 +156,14 @@ function SweptCollisionModule.effectiveRadius(shape: CastShape?, radius: number,
 	return computeEffectiveRadius(resolveCastShape(shape, radius, castSize), radius, castSize)
 end
 
-local sharedCastParams = RaycastParams.new()
-sharedCastParams.FilterType = Enum.RaycastFilterType.Exclude
-
 local function defaultCast(
 	origin: vector,
 	direction: vector,
 	shape: CastShape,
 	radius: number,
 	castSize: vector?,
-	filter: { Instance },
-	include: boolean
+	params: RaycastParams
 ): RaycastResult?
-	sharedCastParams.FilterType = if include then Enum.RaycastFilterType.Include else Enum.RaycastFilterType.Exclude
-	sharedCastParams.FilterDescendantsInstances = filter
 	local pos = Vector3.new(origin.x, origin.y, origin.z)
 	local dir = Vector3.new(direction.x, direction.y, direction.z)
 	if shape == "Blockcast" and castSize ~= nil then
@@ -168,11 +171,11 @@ local function defaultCast(
 		local by = math.max(1e-3, math.abs(castSize.y))
 		local bz = math.max(1e-3, math.abs(castSize.z))
 		local lookAt = if dir.Magnitude > 1e-6 then CFrame.lookAt(pos, pos + dir) else CFrame.new(pos)
-		return workspace:Blockcast(lookAt, Vector3.new(bx, by, bz), dir, sharedCastParams)
+		return workspace:Blockcast(lookAt, Vector3.new(bx, by, bz), dir, params)
 	elseif shape == "Spherecast" and radius > 0 then
-		return workspace:Spherecast(pos, radius, dir, sharedCastParams)
+		return workspace:Spherecast(pos, radius, dir, params)
 	end
-	return workspace:Raycast(pos, dir, sharedCastParams)
+	return workspace:Raycast(pos, dir, params)
 end
 
 local function sweptSphereEntry(
@@ -397,6 +400,13 @@ function SweptCollisionModule.new(): SweptCollision
 		hasDynamicWorld = false,
 	}
 
+	local excludeParams = RaycastParams.new()
+	excludeParams.FilterType = Enum.RaycastFilterType.Exclude
+	local includeParams = RaycastParams.new()
+	includeParams.FilterType = Enum.RaycastFilterType.Include
+	local filterGrid: WorldGridModule.WorldGrid? = nil
+	local filterVersion = -1
+
 	local self: SweptCollision = {
 		evaluateSpan = nil :: any,
 	}
@@ -580,8 +590,6 @@ function SweptCollisionModule.new(): SweptCollision
 		local rayDirZ = rayEndZ - az
 		local rayLen = math.sqrt(rayDirX * rayDirX + rayDirY * rayDirY + rayDirZ * rayDirZ)
 
-		-- Contract: the static pass trusts worldGrid. A static part moved or added after the bake is invisible here
-		-- until the grid is re-marked (clearStatic + markStaticPart).
 		local staticOccupied = worldGrid.isStaticOccupiedSegment(
 			ax,
 			ay,
@@ -599,11 +607,17 @@ function SweptCollisionModule.new(): SweptCollision
 			local originVec = vector.create(ax, ay, az)
 			local dirVec = vector.create(rayDirX, rayDirY, rayDirZ)
 			local dynamicFilter = worldGrid.getDynamicExclude()
+			if raycastFn == nil and (filterGrid ~= worldGrid or filterVersion ~= worldGrid.version) then
+				excludeParams.FilterDescendantsInstances = dynamicFilter
+				includeParams.FilterDescendantsInstances = dynamicFilter
+				filterGrid = worldGrid
+				filterVersion = worldGrid.version
+			end
 			local staticResult: RaycastResult? = nil
 			if shouldRayStatic then
 				staticResult = if raycastFn ~= nil
 					then raycastFn(originVec, dirVec, dynamicFilter, resolvedShape, span.castSize, effShapeRadius)
-					else defaultCast(originVec, dirVec, resolvedShape, effShapeRadius, span.castSize, dynamicFilter, false)
+					else defaultCast(originVec, dirVec, resolvedShape, effShapeRadius, span.castSize, excludeParams)
 			end
 			local dynamicResult: RaycastResult? = nil
 			if shouldRayDynamic and #dynamicFilter > 0 then
@@ -613,7 +627,7 @@ function SweptCollisionModule.new(): SweptCollision
 						dynamicResult = nil
 					end
 				else
-					dynamicResult = defaultCast(originVec, dirVec, resolvedShape, effShapeRadius, span.castSize, dynamicFilter, true)
+					dynamicResult = defaultCast(originVec, dirVec, resolvedShape, effShapeRadius, span.castSize, includeParams)
 				end
 			end
 			local result: RaycastResult? = staticResult
@@ -655,19 +669,7 @@ function SweptCollisionModule.new(): SweptCollision
 
 		local resolvedKind: Types.HitKind? = bestKind
 		if resolvedKind == nil then
-			return {
-				hit = nil,
-				continueSpan = nil,
-				newVelX = nil,
-				newVelY = nil,
-				newVelZ = nil,
-				newPosX = nil,
-				newPosY = nil,
-				newPosZ = nil,
-				consumePiercing = false,
-				consumeRicochet = false,
-				pierceCost = 1,
-			}
+			return NO_HIT
 		end
 
 		local finalKind: Types.HitKind = resolvedKind

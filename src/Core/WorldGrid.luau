@@ -35,6 +35,15 @@ export type DynamicWorldPart = {
 	instance: BasePart,
 }
 
+export type StaticBox = {
+	minX: number,
+	minY: number,
+	minZ: number,
+	maxX: number,
+	maxY: number,
+	maxZ: number,
+}
+
 export type WorldGrid = {
 	cellSize: number,
 	invCellSize: number,
@@ -44,8 +53,11 @@ export type WorldGrid = {
 	dynamicInstances: { Instance },
 	dynamicSet: { [Instance]: boolean },
 	version: number,
-	markStaticBounds: (minPos: vector, maxPos: vector, padding: number?) -> (),
+	markStaticBounds: (minPos: vector, maxPos: vector, padding: number?) -> number,
+	unmarkStaticBounds: (id: number) -> (),
 	markStaticPart: (part: BasePart, padding: number?) -> (),
+	unmarkStaticPart: (part: BasePart) -> (),
+	getStaticBounds: () -> { StaticBox },
 	clearStatic: () -> (),
 	isStaticOccupiedSegment: (
 		ax: number,
@@ -61,6 +73,11 @@ export type WorldGrid = {
 	getDynamicParts: () -> { DynamicWorldPart },
 	getDynamicExclude: () -> { Instance },
 	isDynamicInstance: (inst: Instance) -> boolean,
+}
+
+type StaticEntry = {
+	box: StaticBox,
+	keys: { number },
 }
 
 local WorldGridModule = {}
@@ -90,7 +107,10 @@ function WorldGridModule.new(cellSize: number): WorldGrid
 		dynamicSet = {},
 		version = 0,
 		markStaticBounds = nil :: any,
+		unmarkStaticBounds = nil :: any,
 		markStaticPart = nil :: any,
+		unmarkStaticPart = nil :: any,
+		getStaticBounds = nil :: any,
 		clearStatic = nil :: any,
 		isStaticOccupiedSegment = nil :: any,
 		registerDynamicPart = nil :: any,
@@ -100,8 +120,25 @@ function WorldGridModule.new(cellSize: number): WorldGrid
 		isDynamicInstance = nil :: any,
 	}
 
-	local function rebuildDynamicList(): ()
+	local cellCounts: { [number]: number } = {}
+	local boundsEntries: { [number]: StaticEntry } = {}
+	local nextBoundsId = 0
+	local partEntries: { [BasePart]: StaticEntry } = {}
+	local partConnections: { [BasePart]: RBXScriptConnection } = {}
+	local destroyingConnections: { [number]: RBXScriptConnection } = {}
+
+	local dynamicDirty = false
+
+	local function invalidateDynamic(): ()
 		self.version += 1
+		dynamicDirty = true
+	end
+
+	local function flushDynamic(): ()
+		if not dynamicDirty then
+			return
+		end
+		dynamicDirty = false
 		table.clear(self.dynamicList)
 		table.clear(self.dynamicInstances)
 		table.clear(self.dynamicSet)
@@ -112,24 +149,70 @@ function WorldGridModule.new(cellSize: number): WorldGrid
 		end
 	end
 
-	self.markStaticBounds = function(minPos: vector, maxPos: vector, padding: number?): ()
+	local function occupy(minPos: vector, maxPos: vector, padding: number?): StaticEntry
 		self.version += 1
 		local pad = if padding ~= nil and padding > 0 then padding else 0
+		local box: StaticBox = {
+			minX = minPos.x - pad,
+			minY = minPos.y - pad,
+			minZ = minPos.z - pad,
+			maxX = maxPos.x + pad,
+			maxY = maxPos.y + pad,
+			maxZ = maxPos.z + pad,
+		}
 		local inv = self.invCellSize
-		local ix0 = math.floor((minPos.x - pad) * inv)
-		local iy0 = math.floor((minPos.y - pad) * inv)
-		local iz0 = math.floor((minPos.z - pad) * inv)
-		local ix1 = math.floor((maxPos.x + pad) * inv)
-		local iy1 = math.floor((maxPos.y + pad) * inv)
-		local iz1 = math.floor((maxPos.z + pad) * inv)
-
+		local keys: { number } = {}
 		local occupied = self.occupiedCells
-		for ix = ix0, ix1 do
-			for iy = iy0, iy1 do
-				for iz = iz0, iz1 do
-					occupied[hashCell(ix, iy, iz)] = true
+		for ix = math.floor(box.minX * inv), math.floor(box.maxX * inv) do
+			for iy = math.floor(box.minY * inv), math.floor(box.maxY * inv) do
+				for iz = math.floor(box.minZ * inv), math.floor(box.maxZ * inv) do
+					local key = hashCell(ix, iy, iz)
+					keys[#keys + 1] = key
+					cellCounts[key] = (cellCounts[key] or 0) + 1
+					occupied[key] = true
 				end
 			end
+		end
+		return { box = box, keys = keys }
+	end
+
+	local function release(entry: StaticEntry): ()
+		self.version += 1
+		for _, key in entry.keys do
+			local remaining = cellCounts[key] - 1
+			if remaining > 0 then
+				cellCounts[key] = remaining
+			else
+				cellCounts[key] = nil
+				self.occupiedCells[key] = nil
+			end
+		end
+	end
+
+	self.markStaticBounds = function(minPos: vector, maxPos: vector, padding: number?): number
+		nextBoundsId += 1
+		boundsEntries[nextBoundsId] = occupy(minPos, maxPos, padding)
+		return nextBoundsId
+	end
+
+	self.unmarkStaticBounds = function(id: number): ()
+		local entry = boundsEntries[id]
+		if entry ~= nil then
+			boundsEntries[id] = nil
+			release(entry)
+		end
+	end
+
+	self.unmarkStaticPart = function(part: BasePart): ()
+		local connection: RBXScriptConnection? = partConnections[part]
+		if connection ~= nil then
+			connection:Disconnect()
+			partConnections[part] = nil
+		end
+		local entry = partEntries[part]
+		if entry ~= nil then
+			partEntries[part] = nil
+			release(entry)
 		end
 	end
 
@@ -143,16 +226,38 @@ function WorldGridModule.new(cellSize: number): WorldGrid
 		local extY = math.abs(r10) * half.X + math.abs(r11) * half.Y + math.abs(r12) * half.Z
 		local extZ = math.abs(r20) * half.X + math.abs(r21) * half.Y + math.abs(r22) * half.Z
 
-		self.markStaticBounds(
+		self.unmarkStaticPart(part)
+		partEntries[part] = occupy(
 			vector.create(pos.X - extX, pos.Y - extY, pos.Z - extZ),
 			vector.create(pos.X + extX, pos.Y + extY, pos.Z + extZ),
 			padding
 		)
+		partConnections[part] = part.Destroying:Connect(function()
+			self.unmarkStaticPart(part)
+		end)
+	end
+
+	self.getStaticBounds = function(): { StaticBox }
+		local boxes: { StaticBox } = {}
+		for _, entry in pairs(boundsEntries) do
+			boxes[#boxes + 1] = entry.box
+		end
+		for _, entry in pairs(partEntries) do
+			boxes[#boxes + 1] = entry.box
+		end
+		return boxes
 	end
 
 	self.clearStatic = function(): ()
 		self.version += 1
 		table.clear(self.occupiedCells)
+		table.clear(cellCounts)
+		table.clear(boundsEntries)
+		table.clear(partEntries)
+		for _, connection in pairs(partConnections) do
+			connection:Disconnect()
+		end
+		table.clear(partConnections)
 	end
 
 	self.isStaticOccupiedSegment = function(
@@ -183,10 +288,6 @@ function WorldGridModule.new(cellSize: number): WorldGrid
 
 		local occupied = self.occupiedCells
 
-		-- Dilation radius: any cell whose box lies within `pad` of the
-		-- segment is within Chebyshev distance 1 + ceil(pad / cellSize) of
-		-- some cell the segment passes through, so the dilated DDA visit
-		-- set below is a superset of the padded-segment cell set.
 		local r = 1 + math.ceil(pad * inv)
 		local dilaSpan = 2 * r + 1
 		local dilaCost = dilaSpan * dilaSpan * dilaSpan
@@ -196,8 +297,6 @@ function WorldGridModule.new(cellSize: number): WorldGrid
 		local spanZ = iz1 - iz0 + 1
 
 		if spanX * spanY * spanZ <= dilaCost then
-			-- Small bounding box (the common substep case): a direct AABB
-			-- scan is cheaper than even a single dilated DDA step.
 			for ix = ix0, ix1 do
 				for iy = iy0, iy1 do
 					for iz = iz0, iz1 do
@@ -211,10 +310,6 @@ function WorldGridModule.new(cellSize: number): WorldGrid
 			return false
 		end
 
-		-- Long segment: Amanatides & Woo grid traversal (DDA) from a to b,
-		-- checking the dilated neighborhood of each visited cell. Caps the
-		-- cost at O(cells crossed) instead of O(cells in the bounding box),
-		-- which the AABB scan above cannot do for long diagonal casts.
 		local dx = bx - ax
 		local dy = by - ay
 		local dz = bz - az
@@ -262,7 +357,6 @@ function WorldGridModule.new(cellSize: number): WorldGrid
 		end
 
 		while true do
-			-- Check the dilated neighborhood of the current cell.
 			local cx0 = ix - r
 			local cy0 = iy - r
 			local cz0 = iz - r
@@ -280,7 +374,6 @@ function WorldGridModule.new(cellSize: number): WorldGrid
 				end
 			end
 
-			-- Advance along the axis with the nearest boundary crossing.
 			if tMaxX < tMaxY then
 				if tMaxX < tMaxZ then
 					if tMaxX > 1 then
@@ -311,31 +404,49 @@ function WorldGridModule.new(cellSize: number): WorldGrid
 		return false
 	end
 
+	local function disconnectDestroying(id: number): ()
+		local connection: RBXScriptConnection? = destroyingConnections[id]
+		if connection ~= nil then
+			connection:Disconnect()
+			destroyingConnections[id] = nil
+		end
+	end
+
+	self.unregisterDynamicPart = function(id: number): ()
+		disconnectDestroying(id)
+		if self.dynamicParts[id] ~= nil then
+			self.dynamicParts[id] = nil
+			invalidateDynamic()
+		end
+	end
+
 	self.registerDynamicPart = function(id: number, part: BasePart): ()
+		disconnectDestroying(id)
 		self.dynamicParts[id] = {
 			id = id,
 			instance = part,
 		}
-		rebuildDynamicList()
-	end
-
-	self.unregisterDynamicPart = function(id: number): ()
-		if self.dynamicParts[id] ~= nil then
-			self.dynamicParts[id] = nil
-			rebuildDynamicList()
-		end
+		destroyingConnections[id] = part.Destroying:Connect(function()
+			local entry = self.dynamicParts[id]
+			if entry ~= nil and entry.instance == part then
+				self.unregisterDynamicPart(id)
+			end
+		end)
+		invalidateDynamic()
 	end
 
 	self.getDynamicParts = function(): { DynamicWorldPart }
+		flushDynamic()
 		return self.dynamicList
 	end
 
-	-- Instances the static cast must exclude. Rebuilt only when the dynamic registry changes.
 	self.getDynamicExclude = function(): { Instance }
+		flushDynamic()
 		return self.dynamicInstances
 	end
 
 	self.isDynamicInstance = function(inst: Instance): boolean
+		flushDynamic()
 		return self.dynamicSet[inst] == true
 	end
 

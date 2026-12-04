@@ -321,41 +321,27 @@ What these numbers do not measure: they are step time only, with the renderer di
 ## Changelog (V6)
 
 <details open>
-<summary><b>V6</b></summary>
-
-Added:
-
-- Spall (deterministic fragmentation): pass a `spall` config to `BallisticCast.new` and give projectiles the new `Types.FlagBits.SPALL` flag; every hit queues `count` children with RNG seeded from (slot, gen, hit index), so replays and the serial/Actor paths produce identical fragments in the same order. Growth is bounded by `count^maxDepth` and a `capacityFraction` gate.
-- Corner-trap ricochet handling: the Stepper detects periodic ricochet orbits via state recurrence (window of 16 rebases) and settles the projectile deterministically at rest to expire naturally; only a non-recurring orbit still unresolved after 64 hops frees the projectile through `Expired`.
-- Span resume after hit chains: a span resumes from the first unresolved instant (up to 64 hops per span) identically on the serial, Actor, and fallback paths.
-- Per-projectile cast shapes: `castShape` / `castSize` overrides on `Fire`, stored per-slot in EntityStore, replacing the single default shape. New `defaultCastShape` / `defaultCastSize` engine config.
-- Wall-thickness-aware piercing: SweptCollision reverse-raycasts the hit instance to measure wall thickness and scales pierce cost and re-entry advance accordingly.
-- ParallelPool adaptive gate: `actorThreshold` now defaults to an adaptive threshold re-derived from EMA cost measurements (one parallel probe tick every 10 s); pin a number to fix the gate. New `shardByCost` (cost-estimated sharding for mixed-speed loads) and `trackStats` (fills `pool.lastStats`) options.
-- PierceTable: `byTarget` per-target armor overrides, `setResolverModule` for running resolvers on Actors, `snapshot` / `equal` / `apply` for pool sync, and free passes (a cost of 0 or less spends no budget).
-- Wire versioning: `WIRE_VERSION = 4` with `version` and `decodeError` fields on all wire messages, plus claim rate limiting (`maxClaimsPerSec`) and resync drift validation (`rewindWindowSec`, `rewindSlack`, `resyncMinIntervalSec`, and the resync drift limits).
-- WorldGrid: dynamic instance tracking (`getDynamicExclude`) and Amanatides & Woo DDA traversal for long-segment static occupancy checks.
-- EntityStore: buffer-backed free-slot stack, bidirectional slot/server ID maps, `kill` with generation validation, and `allocFailures` tracking.
-- Engine hardening: spawn validation (drag, flags, localId, cast shape, duplicate localIds), spawn batch truncation at 1024 entries, `xpcall`-wrapped stepping with a re-entrancy guard, and deferred handle releases during stepping.
-- Renderer options: `bulkMoveChunk` and `lodDistance` for chunked BulkMoveTo and far-projectile LOD.
-- ClosedFormLTI rewritten: 9-term Horner-form series with a single `KT_SERIES` threshold (0.04) replacing the multi-branch epsilon-regime evaluation.
-- HitHistory: dynamic ring sizing from the rewind window, hash-based slot lookup instead of linear search, and a 0.25 s max sample-span gap check.
+<summary><b>V6.1.0</b></summary>
 
 Changed:
 
-- Caster Heartbeat loop now sub-steps (max 0.1 s per step) so long frame hitches don't produce one giant span.
-- Ricochets no longer carry velocity; the Stepper reflects the integrator velocity at the hit instant.
-- Hit claim validation uses the projectile's effective radius (Spherecast-aware) instead of the default radius, and validates position quantization and duplicate targets.
-- `applyResyncWire` validates drift against the expected trajectory and rejects resync after expiry.
-- exp drift tolerance damping factor capped at 60 (was 16).
-- Resync flag safety via `CLIENT_SAFE_FLAGS_MASK`.
+- Debug sinks are resolved lazily instead of once at module load.
+- Stepped evaluation returns immediately for settled, trapped, terminated, or
+expired projectiles, keeping serial and Actor result application consistent.
 
 Fixed:
 
-- `getPositionAt` clamps query time to the projectile's valid lifetime range instead of extrapolating.
-- Resync no longer accepted for expired projectiles, and drift is checked against the predicted trajectory rather than just the reported position.
-- FixedPoint quantization returns nil on out-of-range instead of silently clamping.
-- Rebuild storms prevented in the hitbox controller via a deferred rebuild queue.
-- Killed entities are correctly skipped in both the serial and Actor result application paths.
+- Worker state synchronization now invalidates cached static-world and PierceTable
+  snapshots on version or data changes, preventing stale Actor results.
+- Parallel worker failures are isolated with `pcall`/`xpcall`, allowing workers to
+  report cleanly instead of leaving stepping or reply state incomplete.
+- Lifetime expiry and stepped spans now use consistent start/end boundaries,
+  preventing projectiles from being processed after expiry or skipped on a tick
+  boundary.
+- SweptCollision no longer reuses shared mutable raycast parameters, avoiding
+  cross-call filter state leaks.
+- Dynamic and destroyed WorldGrid entries are removed immediately and cannot
+  leave stale occupied cells or destroying-connections behind.
 
 </details>
 

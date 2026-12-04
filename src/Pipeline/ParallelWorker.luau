@@ -2,7 +2,7 @@
 --[[
  crimoFD 2026 presents...
 
-    ParallelWorker: Actor-side executor of the hitbox pass and the world pass
+   ParallelWorker: Actor-side executor of the hitbox pass and the world pass
 
     One "step" message per Actor per tick:
       (batchId, tickId, jobBuffer, jobCount, hitboxBuffer, hitboxCount, headerBuffer, worldVersion, staticBuffer|false, filter|false)
@@ -90,8 +90,10 @@ function ParallelWorker.start(actor: Actor, reply: BindableEvent): ()
 	local recordPool: { Types.HitboxRecord } = {}
 	local jobScratch = Codec.newJobScratch()
 	local forceSyncSend = false
+	local hasStatic = false
+	local hasPierce = false
 
-	local function send(batchId: number, tickId: number, payload: buffer, computeSec: number): ()
+	local function send(batchId: number, tickId: number, payload: buffer, computeSec: number?): ()
 		if not forceSyncSend then
 			local ok = pcall(reply.Fire, reply, batchId, tickId, payload, computeSec)
 			if ok then
@@ -102,6 +104,51 @@ function ParallelWorker.start(actor: Actor, reply: BindableEvent): ()
 		task.synchronize()
 		reply:Fire(batchId, tickId, payload, computeSec)
 		task.desynchronize()
+	end
+
+	local function evaluate(
+		tickId: number,
+		jobBuf: buffer,
+		jobCount: number,
+		hbBuf: buffer,
+		hbCount: number,
+		hdr: buffer,
+		staticBuf: any,
+		filter: any,
+		pierce: any
+	): (buffer, number)
+		local newStatic = typeof(staticBuf) == "buffer"
+		local newPierce = type(pierce) == "table"
+		if newStatic then
+			hasStatic = false
+		end
+		if newPierce then
+			hasPierce = false
+		end
+
+		if newPierce then
+			PierceTable.apply(pierce)
+			hasPierce = true
+		end
+		if newStatic then
+			Codec.applyStatic(staticBuf, worldGrid)
+			Codec.applyFilter(filter, worldGrid)
+			task.synchronize()
+			staticParams.FilterDescendantsInstances = worldGrid.getDynamicExclude()
+			task.desynchronize()
+			hasStatic = true
+		end
+		assert(hasStatic and hasPierce, "ParallelWorker: static or pierce data missing")
+
+		local sweepDt = Codec.applyHeader(hdr, stepper, hitboxGrid, worldGrid)
+		hitboxGrid.beginTick(tickId, sweepDt)
+		Codec.unpackHitboxes(hbBuf, hbCount, hitboxGrid, recordPool)
+
+		local job = Codec.decodeJob(jobScratch, jobBuf, jobCount, hdr)
+		local t0 = os.clock()
+		local outputs = stepper.evaluateWorkerJob(job, hitboxGrid, worldGrid, nil, cast :: any)
+		local computeSec = os.clock() - t0
+		return Codec.packResults(outputs), computeSec
 	end
 
 	actor:BindToMessageParallel(
@@ -119,28 +166,16 @@ function ParallelWorker.start(actor: Actor, reply: BindableEvent): ()
 			filter: any,
 			pierce: any
 		)
-			if type(pierce) == "table" then
-				PierceTable.apply(pierce)
+			local ok, result, computeSec =
+				pcall(evaluate, tickId, jobBuf, jobCount, hbBuf, hbCount, hdr, staticBuf, filter, pierce)
+			if ok then
+				send(batchId, tickId, result :: any, computeSec)
+				return
 			end
-			local sweepDt = Codec.applyHeader(hdr, stepper, hitboxGrid, worldGrid)
-			hitboxGrid.beginTick(tickId, sweepDt)
-			Codec.unpackHitboxes(hbBuf, hbCount, hitboxGrid, recordPool)
-
-			if typeof(staticBuf) == "buffer" then
-				Codec.applyStatic(staticBuf, worldGrid)
-			end
-			if type(filter) == "table" then
-				Codec.applyFilter(filter, worldGrid)
-				task.synchronize()
-				staticParams.FilterDescendantsInstances = worldGrid.getDynamicExclude()
-				task.desynchronize()
-			end
-
-			local job = Codec.decodeJob(jobScratch, jobBuf, jobCount, hdr)
-			local t0 = os.clock()
-			local outputs = stepper.evaluateWorkerJob(job, hitboxGrid, worldGrid, nil, cast :: any)
-			local computeSec = os.clock() - t0
-			send(batchId, tickId, Codec.packResults(outputs), computeSec)
+			task.desynchronize()
+			warn("ParallelWorker: step failed:", result)
+			jobScratch = Codec.newJobScratch()
+			send(batchId, tickId, buffer.create(0), nil)
 		end
 	)
 end

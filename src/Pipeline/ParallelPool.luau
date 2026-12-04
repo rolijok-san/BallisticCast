@@ -146,9 +146,6 @@ type Run = {
 	computeSum: number,
 }
 
--- Damping, not performance guesses: the margin biases the gate toward serial, the deadband stops
--- minCount jittering on EMA noise, the warm-up lets ema()'s min-filter settle before the gate moves.
--- The probe interval only bounds how long a wrongly raised gate stays shut.
 local GATE_MARGIN = 1.15
 local GATE_DEADBAND = 0.15
 local WARMUP_SAMPLES = 8
@@ -177,9 +174,6 @@ function ParallelPoolModule.attach(stepper: StepperModule.Stepper, cfg: PoolConf
 	local cum: { number } = {}
 	local current: Run? = nil
 
-	-- Measured cost model (EMAs of seconds). fixed: per-tick main-thread cost independent of n.
-	-- packPer: main-thread pack cost per projectile. computePer: worker evaluate time per projectile
-	-- (the serial-path cost).
 	local fixed, packPer, computePer = 0, 0, 0
 	local samples = 0
 
@@ -210,8 +204,6 @@ function ParallelPoolModule.attach(stepper: StepperModule.Stepper, cfg: PoolConf
 
 	local pool: ParallelPool
 
-	-- First 4 samples keep the minimum (cold caches and JIT inflate them); after that an
-	-- EMA whose sample is capped at 3x the average, so one GC spike moves it at most 20%.
 	local function ema(old: number, x: number): number
 		if old == 0 then
 			return x
@@ -222,10 +214,6 @@ function ParallelPoolModule.attach(stepper: StepperModule.Stepper, cfg: PoolConf
 		return old + (math.min(x, old * 3) - old) * 0.1
 	end
 
-	-- Fed by every fully answered parallel tick; no tuned thresholds.
-	--   parallel main-thread cost = fixed + (packPer + apply) * n
-	--   serial   main-thread cost = (computePer + apply) * n   (workers run the same code)
-	-- Apply cancels, so parallel wins above n = fixed / (computePer - packPer); keep GATE_MARGIN.
 	local function adapt(items: number, fixedT: number, packT: number, computeSum: number): ()
 		samples += 1
 		fixed = ema(fixed, fixedT)
@@ -241,9 +229,6 @@ function ParallelPoolModule.attach(stepper: StepperModule.Stepper, cfg: PoolConf
 		end
 	end
 
-	-- Serial ticks produce no samples, so let one through as a parallel probe every
-	-- PROBE_INTERVAL_SEC of wall time (frame-rate independent, unlike a tick count); otherwise a
-	-- gate raised by a bad estimate could never reopen. 32 = the gate's lower clamp.
 	local lastProbe = os.clock()
 	local function probe(count: number): boolean
 		local now = os.clock()
@@ -399,7 +384,7 @@ function ParallelPoolModule.attach(stepper: StepperModule.Stepper, cfg: PoolConf
 					then cum[to] - (if rangeFrom > 0 then cum[rangeFrom] else 0)
 					else n
 				local attachStatic = sentVersion[actor] ~= version
-				local attachPierce = pierceChanged or sentPierce[actor] == nil
+				local attachPierce = sentPierce[actor] ~= pierceCurrent
 				if attachStatic and staticBuf == nil then
 					staticBuf = Codec.packStatic(worldGrid)
 					filter = worldGrid.getDynamicExclude()
@@ -554,13 +539,17 @@ function ParallelPoolModule.attach(stepper: StepperModule.Stepper, cfg: PoolConf
 			if results ~= nil then
 				stepperRef.applyWorkerResults(entityStore, results, onHit, onExpire, onTerminate)
 			else
+				local actor: Actor? = actors[job.actorIdx]
+				if job.sent and actor ~= nil then
+					sentVersion[actor] = nil
+					sentPierce[actor] = nil
+				end
 				local decoded = Codec.decodeJob(fallbackScratch, job.buf, job.n, hdr)
 				local outputs = stepperRef.evaluateWorkerJob(decoded, hitboxGrid, worldGrid, collision, nil)
 				stepperRef.applyWorkerResults(entityStore, outputs, onHit, onExpire, onTerminate)
 			end
 		end
 
-		-- Learn only from ticks where every worker answered (timeouts run a fallback on main).
 		if sentCount > 0 and rItems == processed then
 			adapt(processed, (cA - c0) + sendT, packT, rCompute)
 		end
